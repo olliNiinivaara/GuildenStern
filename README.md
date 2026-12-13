@@ -1,5 +1,4 @@
-$\color{Orange}\Huge{\textbf{testi}}$
-<code style="color : orange">toinen testi</code>
+$\color{Orange}\Huge{\textbf{Alpha version of Guildenstern 10 is available at version10 branch. Please checkout and test. }}$
 
 # GuildenStern
 
