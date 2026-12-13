@@ -12,7 +12,7 @@ from nativesockets import htons
 from std/strutils import startsWith
 from std/bitops import setBit
 when not defined(nimdoc):
-  from sha import secureHash, `$`
+  from viscera/sha1 import secureHash, `$`
 export posix.SocketHandle
 
 import httpserver
