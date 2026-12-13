@@ -1,0 +1,113 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Requests — guildenstern guide</title><style></style>
+<link rel="stylesheet" href="style.css">
+</head><body><div id="layout"><nav id="sidebar"><a href="introduction.html">Introduction</a>
+<h3>Part I — streamserver</h3>
+<a href="requests.html">Requests</a>
+<a href="body.html">Reading the body</a>
+<a href="responses.html">Responses</a>
+<a href="forms.html">Forms</a>
+<a href="files.html">Files</a>
+<a href="config.html">Configuration and operations</a>
+<h3>Part II — wsserver</h3>
+<a href="wsupgrade.html">Upgrade request</a>
+<a href="wsreceiving.html">Receiving and sending</a>
+<a href="wsclient.html">Client mode</a>
+<a href="wslifecycle.html">Lifecycle</a>
+<a href="wsconfig.html">Configuration</a>
+<a href="wsshowcase.html">Showcase</a></nav>
+<main id="content"><h1>Requests</h1>
+<p>Every request arrives to requestHandler proc which you give as parameter to the server when you call its start procedure. The reequestHandler contains a <code>Http</code> object as paramenter which carries context information about the request in flight. The handler is a {.flow.} prog, meaning that
+while it waits for io, other connections also on same thread can still make progress (see <a href="https://github.com/ghazalialshafi/stagelane/blob/main/docs/guide.md">StageLane</a> for details.)</p>
+<h2>Spans and the copy rule</h2>
+<p>Everything you read from a request is a <strong><code>Span</code></strong> — a non-owning <code>(ptr, len)</code>
+immutable zero-copy view into one of server's' fixed memory regions, called a slot.
+The slots are being shared between sockets, making the whole server run at constant memory irrespective of connected socket count or request and response lengths.</p>
+<blockquote>
+<p><strong>Note</strong> — stale spans fail silently. A span is valid only until the next
+read or write overwrites the slot. Using it after that does not throw or
+segfault; you just read whatever bytes now sit there. Proceed iteratively, copying
+spans to local strings if need later, and you are safe.</p>
+</blockquote>
+<p>Utilitity procs are available to work on any span (method, path, query value, header, body):</p>
+<table>
+<thead>
+<tr>
+<th>Util</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>startsWith(span, "/api/")</code></td>
+<td>prefix compare</td>
+</tr>
+<tr>
+<td><code>contains(span, "json")</code></td>
+<td>substring search</td>
+</tr>
+<tr>
+<td><code>splitSpan(span, ',')</code></td>
+<td>split (e.g.of list of header values</td>
+</tr>
+<tr>
+<td><code>urlDecode(span)</code></td>
+<td>percent-decode (e.g. for query values)</td>
+</tr>
+<tr>
+<td><code>$span</code></td>
+<td>copy the view into a real string (to save the value for later use)</td>
+</tr>
+</tbody>
+</table>
+<h2>HTTP header section metadata</h2>
+<p>The example below shows usage of available accessors: <code>getMethod</code>, <code>getPath</code>, <code>startsPath</code>,
+<code>isMethod</code>, <code>getQueryParam</code>, <code>getHeaderData</code>, that all must be called first, before starting to <a href="body.html">read the request body</a>.</p>
+<p>Note: <code>getPath</code> returns the raw target <em>including</em> <code>?query</code>, and
+<code>isPath(http, "/hello")</code> is an exact compare against that full target — it does
+match <code>/hello?name=World</code>. The example strips the query first, then
+compares the copied string (or use <code>startsPath</code>/<code>startsWith</code> for prefix routes).</p>
+<h2>Example</h2>
+<div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="n">streamserver</span>
+
+<span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="n">startsWith</span><span class="p">(</span><span class="n">getPath</span><span class="p">(</span><span class="n">http</span><span class="p">),</span><span class="w"> </span><span class="s">&quot;/hello&quot;</span><span class="p">):</span>
+<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">urlDecode</span><span class="p">(</span><span class="n">getQueryParam</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;name&quot;</span><span class="p">))</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;Hello, &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="p">(</span><span class="k">if</span><span class="w"> </span><span class="n">name</span><span class="p">.</span><span class="n">len</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="p">:</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="k">else</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;stranger&quot;</span><span class="p">))</span>
+<span class="w">  </span><span class="k">elif</span><span class="w"> </span><span class="n">startsWith</span><span class="p">(</span><span class="n">getPath</span><span class="p">(</span><span class="n">http</span><span class="p">),</span><span class="w"> </span><span class="s">&quot;/agent&quot;</span><span class="p">):</span>
+<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="n">agent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">$</span><span class="n">getHeaderData</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;User-Agent&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;you are: &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="p">(</span><span class="k">if</span><span class="w"> </span><span class="n">agent</span><span class="p">.</span><span class="n">len</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="p">:</span><span class="w"> </span><span class="n">agent</span><span class="w"> </span><span class="k">else</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;(no User-Agent)&quot;</span><span class="p">))</span>
+<span class="w">  </span><span class="k">elif</span><span class="w"> </span><span class="n">startsWith</span><span class="p">(</span><span class="n">getPath</span><span class="p">(</span><span class="n">http</span><span class="p">),</span><span class="w"> </span><span class="s">&quot;/method&quot;</span><span class="p">):</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;method was &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="o">$</span><span class="n">getMethod</span><span class="p">(</span><span class="n">http</span><span class="p">))</span>
+<span class="w">  </span><span class="k">else</span><span class="p">:</span>
+<span class="w">    </span><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">404</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;not found&quot;</span><span class="p">)</span>
+
+<span class="n">startStreamServer</span><span class="p">(</span><span class="mi">8080</span><span class="p">,</span><span class="w"> </span><span class="n">handleRequest</span><span class="p">)</span>
+<span class="n">waitForShutdown</span><span class="p">()</span>
+</code></pre></div></main></div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('div.codehilite').forEach(function (d) {
+    var b = document.createElement('button');
+    b.className = 'copy-btn';
+    b.type = 'button';
+    b.textContent = 'Copy';
+    b.title = 'Copy code to clipboard';
+    b.addEventListener('click', function () {
+      var pre = d.querySelector('pre');
+      var text = pre ? pre.innerText : d.innerText;
+      function done(ok) {
+        b.textContent = ok ? 'Copied!' : 'Select+Ctrl+C';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1200);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); },
+                                                function () { done(false); });
+      } else { done(false); }
+    });
+    d.appendChild(b);
+  });
+});
+</script>
+</body></html>

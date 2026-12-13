@@ -1,0 +1,92 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Responses — guildenstern guide</title><style></style>
+<link rel="stylesheet" href="style.css">
+</head><body><div id="layout"><nav id="sidebar"><a href="introduction.html">Introduction</a>
+<h3>Part I — streamserver</h3>
+<a href="requests.html">Requests</a>
+<a href="body.html">Reading the body</a>
+<a href="responses.html">Responses</a>
+<a href="forms.html">Forms</a>
+<a href="files.html">Files</a>
+<a href="config.html">Configuration and operations</a>
+<h3>Part II — wsserver</h3>
+<a href="wsupgrade.html">Upgrade request</a>
+<a href="wsreceiving.html">Receiving and sending</a>
+<a href="wsclient.html">Client mode</a>
+<a href="wslifecycle.html">Lifecycle</a>
+<a href="wsconfig.html">Configuration</a>
+<a href="wsshowcase.html">Showcase</a></nav>
+<main id="content"><h1>Responses</h1>
+<p><strong>Responsecode</strong>: Before you start replying with <code>reply</code>, you have the opportunitity to change the responsecode from the default 200 with setting <code>http.responsecode</code>. If you reply nothing (<code>reply(http)</code>), 204 is automatically set.</p>
+<p><strong>Reply headers:</strong> call once <code>setResponseHeaders(http, @[("Name", "value"), ...])</code> before the first <code>reply</code>.</p>
+<p><strong>Simple reply:</strong> <code>reply(http, body)</code> sends a complete response at once. To speed things up slighty (by avoiding chunked response mode), set final to true: <code>reply(http, body, final = true)</code>.</p>
+<p><strong>Chunked / streaming:</strong> call <code>reply(http, chunk)</code> for each part, and then call <code>finishReply(http)</code>.</p>
+<p><strong>Raw responses:</strong> <code>replyRaw(http, code, body)</code> writes a complete response
+directly without using the memory slot — useful on error paths where the slot is
+already tied up (e.g. the 413 sent when an upload exceeds its size limit).</p>
+<p><strong>Error handling:</strong> <code>http.responseStarted</code> tells you whether a response already
+going out. If you detect invalid request or catch an exception during request handling, you should respond with error code only if not already <code>http.responseStarted</code>, otherwise re-raise, and server will just close the connection.</p>
+<p>Example: </p>
+<div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="n">streamserver</span>
+
+<span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">try</span><span class="p">:</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="n">isPath</span><span class="p">(</span><span class="s">&quot;/stream&quot;</span><span class="p">):</span>
+<span class="w">      </span><span class="k">for</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="p">..</span><span class="w"> </span><span class="mi">10</span><span class="p">:</span><span class="w"> </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;tick &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="o">$</span><span class="n">i</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
+<span class="w">      </span><span class="n">finishReply</span><span class="p">(</span><span class="n">http</span><span class="p">)</span>
+
+<span class="w">    </span><span class="k">elif</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="n">isPath</span><span class="p">(</span><span class="s">&quot;/json&quot;</span><span class="p">):</span>
+<span class="w">      </span><span class="n">setResponseHeaders</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="o">@[</span><span class="p">(</span><span class="s">&quot;Content-Type&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;application/json&quot;</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="s">&quot;X-Powered-By&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;guildenstern&quot;</span><span class="p">)</span><span class="o">]</span><span class="p">)</span>
+<span class="w">      </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;&quot;&quot;</span><span class="s">{&quot;ok&quot;:true}\n</span><span class="s2">&quot;&quot;&quot;</span><span class="p">)</span>
+
+<span class="w">    </span><span class="k">elif</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="n">isPath</span><span class="p">(</span><span class="s">&quot;/teapot&quot;</span><span class="p">):</span>
+<span class="w">      </span><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">418</span>
+<span class="w">      </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;I am a teapot</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
+
+<span class="w">    </span><span class="k">elif</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="n">isPath</span><span class="p">(</span><span class="s">&quot;/failure&quot;</span><span class="p">):</span><span class="w"> </span><span class="k">raise</span><span class="w"> </span><span class="n">newException</span><span class="p">(</span><span class="n">IOError</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;IO Failure&quot;</span><span class="p">)</span>
+
+<span class="w">    </span><span class="k">else</span><span class="p">:</span>
+<span class="w">      </span><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">404</span>
+<span class="w">      </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;404&quot;</span><span class="p">)</span>
+
+<span class="w">  </span><span class="k">except</span><span class="w"> </span><span class="n">Exception</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="n">e</span><span class="p">:</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="n">responseStarted</span><span class="p">:</span>
+<span class="w">      </span><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">500</span>
+<span class="w">      </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;error: &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">e</span><span class="p">.</span><span class="n">msg</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">final</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kp">true</span><span class="p">)</span>
+<span class="w">    </span><span class="k">else</span><span class="p">:</span>
+<span class="w">      </span><span class="k">raise</span>
+
+<span class="n">startStreamServer</span><span class="p">(</span><span class="mi">8080</span><span class="p">,</span><span class="w"> </span><span class="n">handleRequest</span><span class="p">)</span>
+<span class="n">waitForShutdown</span><span class="p">()</span>
+</code></pre></div>
+
+<p>Try it:</p>
+<div class="codehilite"><pre><span></span><code>curl -s --no-buffer http://127.0.0.1:8080/stream   # chunks arrive one by one
+curl -s -i http://127.0.0.1:8080/json              # inspect the headers
+curl -s http://127.0.0.1:8080/teapot
+</code></pre></div></main></div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('div.codehilite').forEach(function (d) {
+    var b = document.createElement('button');
+    b.className = 'copy-btn';
+    b.type = 'button';
+    b.textContent = 'Copy';
+    b.title = 'Copy code to clipboard';
+    b.addEventListener('click', function () {
+      var pre = d.querySelector('pre');
+      var text = pre ? pre.innerText : d.innerText;
+      function done(ok) {
+        b.textContent = ok ? 'Copied!' : 'Select+Ctrl+C';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1200);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); },
+                                                function () { done(false); });
+      } else { done(false); }
+    });
+    d.appendChild(b);
+  });
+});
+</script>
+</body></html>

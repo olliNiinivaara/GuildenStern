@@ -1,0 +1,113 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Receiving and sending — guildenstern guide</title><style></style>
+<link rel="stylesheet" href="style.css">
+</head><body><div id="layout"><nav id="sidebar"><a href="introduction.html">Introduction</a>
+<h3>Part I — streamserver</h3>
+<a href="requests.html">Requests</a>
+<a href="body.html">Reading the body</a>
+<a href="responses.html">Responses</a>
+<a href="forms.html">Forms</a>
+<a href="files.html">Files</a>
+<a href="config.html">Configuration and operations</a>
+<h3>Part II — wsserver</h3>
+<a href="wsupgrade.html">Upgrade request</a>
+<a href="wsreceiving.html">Receiving and sending</a>
+<a href="wsclient.html">Client mode</a>
+<a href="wslifecycle.html">Lifecycle</a>
+<a href="wsconfig.html">Configuration</a>
+<a href="wsshowcase.html">Showcase</a></nav>
+<main id="content"><h1>Receiving and sending messages</h1>
+<p>Once upgraded, the handler loops on messages using:</p>
+<ul>
+<li>
+<p><code>wsRecv(ws)</code> parks until <strong>one complete message</strong> arrives and returns a
+  <code>WsMessage</code> with <code>kind</code> (<code>wmText</code>, <code>wmBinary</code>, <code>wmClose</code>) and <code>data</code> (payload,
+  or the close reason for <code>wmClose</code>). Fragmented frames are reassembled
+  internally; pings are auto-ponged.
+  <strong>Inbound messages must fit into one memory slot</strong>, adjust size with config's <code>memorySlotSizeKb</code>.</p>
+</li>
+<li>
+<p>check whether received message was a close message: <code>if m.kind == wmClose: break</code></p>
+</li>
+<li>
+<p><code>wsSend(ws, data)</code> sends arbitrarily large messages, returns <code>false</code> if the
+  connection is closed/full.</p>
+</li>
+<li>
+<p><code>wsSendTo(srv, targets, data, exclude = nil)</code>  sends a message to all targeted websockets, returns how many could be delivered. By excluding you can prevent self-sends.</p>
+</li>
+<li>
+<p><code>wsBroadcast(srv, data, exclude = ws)</code>Sends to all registered connections, however by default excluding the sender itself</p>
+</li>
+<li>
+<p><code>wsBeginStream(ws)</code> / <code>wsStreamChunk(ws, data)</code> / <code>wsEndStream(ws)</code> combo: for streaming out messages, when you are generating the data on-the-fly. Note that streaming to multiple recipients at once is not supported.</p>
+</li>
+<li>
+<p><code>wsClose(ws, code = 1000)</code> starts a clean close handshake with the given code.</p>
+</li>
+</ul>
+<p>After the loop ends, the connection is done with <code>ws.closeCause</code> and <code>ws.closeDetail</code> available, see <a href="wslifecycle.html">Lifecycle</a>.</p>
+<div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="n">std</span><span class="o">/</span><span class="n">locks</span>
+<span class="kn">import</span><span class="w"> </span><span class="n">wsserver</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">srv</span><span class="p">:</span><span class="w"> </span><span class="n">WsServer</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">group</span><span class="p">:</span><span class="w"> </span><span class="nb">seq</span><span class="o">[</span><span class="n">WsConn</span><span class="o">]</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">groupLock</span><span class="p">:</span><span class="w"> </span><span class="n">Lock</span>
+<span class="n">initLock</span><span class="p">(</span><span class="n">groupLock</span><span class="p">)</span>
+
+<span class="k">proc</span><span class="w"> </span><span class="nf">handleWs</span><span class="p">(</span><span class="n">ws</span><span class="p">:</span><span class="w"> </span><span class="n">WsConn</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">ws</span><span class="p">.</span><span class="n">getPath</span><span class="p">().</span><span class="n">startsWith</span><span class="p">(</span><span class="s">&quot;/ws&quot;</span><span class="p">):</span>
+<span class="w">    </span><span class="n">rejectUpgrade</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="mi">404</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;no websocket here&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="k">return</span>
+<span class="w">  </span><span class="k">try</span><span class="p">:</span><span class="w"> </span><span class="n">acceptUpgrade</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span>
+<span class="w">  </span><span class="k">except</span><span class="w"> </span><span class="n">ValueError</span><span class="p">:</span><span class="w"> </span><span class="k">return</span>
+<span class="w">  </span><span class="k">while</span><span class="w"> </span><span class="n">ws</span><span class="p">.</span><span class="n">open</span><span class="p">:</span>
+<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="n">m</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">wsRecv</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">kind</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">wmClose</span><span class="p">:</span><span class="w"> </span><span class="k">break</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">data</span>
+<span class="w">    </span><span class="k">of</span><span class="w"> </span><span class="nl">&quot;join&quot;</span><span class="o">:</span>
+<span class="w">      </span><span class="n">withLock</span><span class="w"> </span><span class="n">groupLock</span><span class="p">:</span><span class="w"> </span><span class="n">group</span><span class="p">.</span><span class="n">add</span><span class="w"> </span><span class="n">ws</span>
+<span class="w">      </span><span class="n">wsSend</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;joined the room&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="k">of</span><span class="w"> </span><span class="nl">&quot;leave&quot;</span><span class="o">:</span>
+<span class="w">      </span><span class="n">withLock</span><span class="w"> </span><span class="n">groupLock</span><span class="p">:</span>
+<span class="w">        </span><span class="k">let</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">group</span><span class="p">.</span><span class="n">find</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">0</span><span class="p">:</span><span class="w"> </span><span class="n">group</span><span class="p">.</span><span class="n">delete</span><span class="p">(</span><span class="n">i</span><span class="p">)</span>
+<span class="w">      </span><span class="n">wsSend</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;left the room&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="k">of</span><span class="w"> </span><span class="nl">&quot;stream&quot;</span><span class="o">:</span>
+<span class="w">      </span><span class="n">wsBeginStream</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span>
+<span class="w">      </span><span class="k">for</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="p">..</span><span class="w"> </span><span class="mi">5</span><span class="p">:</span><span class="w"> </span><span class="n">wsStreamChunk</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;chunk &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="o">$</span><span class="n">i</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
+<span class="w">      </span><span class="n">wsEndStream</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span>
+<span class="w">    </span><span class="k">else</span><span class="p">:</span>
+<span class="w">      </span><span class="kd">var</span><span class="w"> </span><span class="n">roomN</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span>
+<span class="w">      </span><span class="n">withLock</span><span class="w"> </span><span class="n">groupLock</span><span class="p">:</span>
+<span class="w">        </span><span class="n">roomN</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">wsSendTo</span><span class="p">(</span><span class="n">srv</span><span class="p">,</span><span class="w"> </span><span class="n">group</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;room: &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">data</span><span class="p">,</span><span class="w"> </span><span class="n">exclude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ws</span><span class="p">)</span>
+<span class="w">      </span><span class="n">wsSend</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;delivered to &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="o">$</span><span class="n">roomN</span><span class="p">)</span>
+
+<span class="n">srv</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">startWsServer</span><span class="p">(</span><span class="mi">8080</span><span class="p">,</span><span class="w"> </span><span class="n">handleWs</span><span class="p">)</span>
+<span class="n">waitForShutdown</span><span class="p">()</span>
+</code></pre></div></main></div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('div.codehilite').forEach(function (d) {
+    var b = document.createElement('button');
+    b.className = 'copy-btn';
+    b.type = 'button';
+    b.textContent = 'Copy';
+    b.title = 'Copy code to clipboard';
+    b.addEventListener('click', function () {
+      var pre = d.querySelector('pre');
+      var text = pre ? pre.innerText : d.innerText;
+      function done(ok) {
+        b.textContent = ok ? 'Copied!' : 'Select+Ctrl+C';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1200);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); },
+                                                function () { done(false); });
+      } else { done(false); }
+    });
+    d.appendChild(b);
+  });
+});
+</script>
+</body></html>

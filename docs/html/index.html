@@ -1,0 +1,79 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Introduction — guildenstern guide</title><style></style>
+<link rel="stylesheet" href="style.css">
+</head><body><div id="layout"><nav id="sidebar"><a href="introduction.html">Introduction</a>
+<h3>Part I — streamserver</h3>
+<a href="requests.html">Requests</a>
+<a href="body.html">Reading the body</a>
+<a href="responses.html">Responses</a>
+<a href="forms.html">Forms</a>
+<a href="files.html">Files</a>
+<a href="config.html">Configuration and operations</a>
+<h3>Part II — wsserver</h3>
+<a href="wsupgrade.html">Upgrade request</a>
+<a href="wsreceiving.html">Receiving and sending</a>
+<a href="wsclient.html">Client mode</a>
+<a href="wslifecycle.html">Lifecycle</a>
+<a href="wsconfig.html">Configuration</a>
+<a href="wsshowcase.html">Showcase</a></nav>
+<main id="content"><h1>Introduction</h1>
+<p><strong>Guildenstern</strong> is a HTTP/1.1 &amp; websocket server written in Nim (requires 2.x+) for Linux (requires 5.19+). It is acts as the mediator between a Nim program and an upstream Internet -facing reverse proxy such as Caddy. Guildenstern is based on a modular architecture, where many servers can be run in parallel serving different ports, increasing customizability, robustness, and fault-tolerance. Guildenstern boasts ergonomic UX and state-of-the-art engineering (no memory allocations, multi-threaded, continuation-passing style async flow, io_uring, streaming mode input and output, sophisticated stalled sockets -handling, MPMC websocket communication support, graceful shutdown, etc.) and has no external dependencies.</p>
+<h2>Quickstart: a streamserver</h2>
+<p>Basically, a streamserver is one request handler, one call to start the server, and one wait for shutdown:</p>
+<div class="codehilite"><pre><span></span><code><span class="c"># nim c -r --mm:atomicArc -d:flowThreads example.nim</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="n">streamserver</span>
+
+<span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">let</span><span class="w"> </span><span class="n">path</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">$</span><span class="n">getPath</span><span class="p">(</span><span class="n">http</span><span class="p">)</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="n">startsPath</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;/hello&quot;</span><span class="p">):</span>
+<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">$</span><span class="n">getQueryParam</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;name&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;Hello, &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="p">(</span><span class="k">if</span><span class="w"> </span><span class="n">name</span><span class="p">.</span><span class="n">len</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="p">:</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="k">else</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;stranger&quot;</span><span class="p">)</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;</span><span class="se">\\</span><span class="s">&quot;</span><span class="p">)</span>
+<span class="w">  </span><span class="k">else</span><span class="p">:</span>
+<span class="w">    </span><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">404</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;not found&quot;</span><span class="p">)</span>
+
+<span class="n">startStreamServer</span><span class="p">(</span><span class="mi">8080</span><span class="p">,</span><span class="w"> </span><span class="n">handleRequest</span><span class="p">)</span>
+<span class="n">waitForShutdown</span><span class="p">()</span>
+</code></pre></div>
+
+<p>Try it:</p>
+<div class="codehilite"><pre><span></span><code>curl<span class="w"> </span>-s<span class="w"> </span><span class="s2">&quot;http://127.0.0.1:8080/hello?name=World&quot;</span>
+</code></pre></div>
+
+<p>Things to notice:</p>
+<ul>
+<li><code>handleRequest</code> is a <strong><code>{.flow.}</code></strong> proc — reads and writes may suspend, and the
+  server interleaves other connections while this one waits.</li>
+<li><code>startStreamServer(port, handleRequest, name, config)</code> allocates,
+  initializes and starts the worker threads in one call. See <a href="config.html">Configuration and operations</a> for config options.</li>
+<li><code>waitForShutdown()</code> blocks until SIGINT, SIGTERM, <code>shutdown()</code> or <code>requestForShutdown()</code> received.</li>
+<li>Request getters (<code>getPath</code>, <code>getQueryParam</code>, <code>getHeaderData</code>, ... see  <a href="requests.html">Requests</a>) are fast, they return
+ immutable zero-copy views into the connection's memory slot.</li>
+<li>one or more calls to <code>reply(http, data)</code> sends the response — see <a href="responses.html">Responses</a> for details.</li>
+</ul></main></div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('div.codehilite').forEach(function (d) {
+    var b = document.createElement('button');
+    b.className = 'copy-btn';
+    b.type = 'button';
+    b.textContent = 'Copy';
+    b.title = 'Copy code to clipboard';
+    b.addEventListener('click', function () {
+      var pre = d.querySelector('pre');
+      var text = pre ? pre.innerText : d.innerText;
+      function done(ok) {
+        b.textContent = ok ? 'Copied!' : 'Select+Ctrl+C';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1200);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); },
+                                                function () { done(false); });
+      } else { done(false); }
+    });
+    d.appendChild(b);
+  });
+});
+</script>
+</body></html>

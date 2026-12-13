@@ -1,0 +1,181 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Configuration and operations — guildenstern guide</title><style></style>
+<link rel="stylesheet" href="style.css">
+</head><body><div id="layout"><nav id="sidebar"><a href="introduction.html">Introduction</a>
+<h3>Part I — streamserver</h3>
+<a href="requests.html">Requests</a>
+<a href="body.html">Reading the body</a>
+<a href="responses.html">Responses</a>
+<a href="forms.html">Forms</a>
+<a href="files.html">Files</a>
+<a href="config.html">Configuration and operations</a>
+<h3>Part II — wsserver</h3>
+<a href="wsupgrade.html">Upgrade request</a>
+<a href="wsreceiving.html">Receiving and sending</a>
+<a href="wsclient.html">Client mode</a>
+<a href="wslifecycle.html">Lifecycle</a>
+<a href="wsconfig.html">Configuration</a>
+<a href="wsshowcase.html">Showcase</a></nav>
+<main id="content"><h1>Configuration and operations</h1>
+<h2>Tuning the server</h2>
+<p>Configuration parameters live in <code>ServerConfig</code> object, that can be saved to and loaded from disk.
+The same config object can be passed to many servers (but then be wary of port clashes). Any value &lt;= 0 means
+"use the default".</p>
+<h3>Reference</h3>
+<table>
+<thead>
+<tr>
+<th>Config parameter</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>port</code></td>
+<td>0</td>
+<td>TCP port, 0 = uses the port argument of the start proc instead</td>
+</tr>
+<tr>
+<td><code>reaperTickMs</code></td>
+<td>4000</td>
+<td>Stall-reaper tick interval</td>
+</tr>
+<tr>
+<td><code>memoryPoolSize</code></td>
+<td>3200</td>
+<td>Number of fixed slots in the memory pool. Total pool memory = <code>memoryPoolSize</code> × <code>memorySlotSizeKb</code>, reserved up front — this is the server's <em>whole</em> memory; nothing is heap-allocated per request at runtime. One slot is checked out per active connection/request.</td>
+</tr>
+<tr>
+<td><code>memorySlotSizeKb</code></td>
+<td>16</td>
+<td>KiB per slot. <strong>Must be large enough for the biggest request header block you accept</strong> — <code>readHeader</code> rejects oversize headers. Release builds assert <code>memorySlotSizeKb &gt;= 16</code> (8 KiB header + 8 KiB slack; browsers/curl stay well under 8 KiB). It also caps how much of a request body can sit in one slot — a larger body must be read with the streaming loop as described in chapter <a href="body.html">Reading the body</a>.</td>
+</tr>
+<tr>
+<td><code>loglevel</code></td>
+<td><code>lvlInfo</code></td>
+<td>Minimum level passed to the log callback, lvlTrace shows also internal debug logs</td>
+</tr>
+<tr>
+<td><code>maxSockets</code></td>
+<td>10000</td>
+<td>Capacity of the per-server stall registry (fixed array + free-list). Every tracked connection needs one entry; beyond capacity, connections are closed untracked.</td>
+</tr>
+<tr>
+<td><code>memoryWaitTimeoutMs</code></td>
+<td>5000</td>
+<td>Max time a request waits for a free memory slot before it is answered <code>429 Too Many Requests</code> and closed.</td>
+</tr>
+<tr>
+<td><code>max429PerHour</code></td>
+<td>100</td>
+<td>Escalation: more than this many 429 rejections within one hour produces one <code>lvlError</code> log per window (so a slot-exhaustion flood is visible but not spammy).</td>
+</tr>
+<tr>
+<td><code>stallTimeoutMs</code></td>
+<td>5000</td>
+<td><em>Active</em> connection: max time without receiving any byte before the connection is killed (catches half-open/slow readers).</td>
+</tr>
+<tr>
+<td><code>requestTimeoutSec</code></td>
+<td>30</td>
+<td><em>Active</em> connection: max total time for one complete request, in seconds — catches dribblers that send only few  bytes every now and then.</td>
+</tr>
+<tr>
+<td><code>idleTimeoutMin</code></td>
+<td>60</td>
+<td><em>Passive</em> (keep-alive, waiting for the next request): max idle time before kill, in minutes (fractionals allowed); reaped opportunistically on the server tick. Generous default — behind a reverse proxy the proxy owns client-facing timeouts and this is only the backstop for dead upstream connections.</td>
+</tr>
+<tr>
+<td><code>reusePort</code></td>
+<td><code>false</code></td>
+<td><code>SO_REUSEPORT</code> on the listener (Linux): lets several workers/processes share one port, kernel spreads connections. Forced to <code>true</code> automatically when <code>threadCount &gt; 1</code> (otherwise worker 2+ would fail to bind with EADDRINUSE).</td>
+</tr>
+<tr>
+<td><code>threadCount</code></td>
+<td>0 = cores/2</td>
+<td>Number of worker threads</td>
+</tr>
+</tbody>
+</table>
+<h3>Notes</h3>
+<ul>
+<li>The three timeout knobs are enforced by the stall reaper, which scans the
+  registry on the server's tick — so effective granularity is the tick
+  interval, not the millisecond.</li>
+<li>Pool sizing is a memory-vs-concurrency tradeoff: 3200 × 16 KiB ≈ 50 MiB per
+  server, and up to <code>memoryPoolSize</code> requests can be in flight at
+  once.</li>
+</ul>
+<h2>Config from a file</h2>
+<p><code>loadServerConfig(path)</code> reads an INI-style file (keys are the <code>ServerConfig</code>
+field names, case-insensitive; unknown keys raise — typos fail loudly)</p>
+<p><code>saveServerConfig(path, cfg)</code> writes the same format, handy for snapshotting the running
+config as a reusable fixture.</p>
+<div class="codehilite"><pre><span></span><code># example config file
+port = 7070
+threadCount = 4
+stallTimeoutMs = 10000
+loglevel = debug
+</code></pre></div>
+
+<h2>Logging</h2>
+<p>Set <code>logCallback</code> on the server object to route log lines anywhere — the example
+below echoes them with their level.</p>
+<h2>Graceful shutdown</h2>
+<ul>
+<li><code>waitForShutdown()</code> — call in main after all everything initialized and all servers running; blocks until SIGINT/SIGTERM or
+  <code>requestShutdown()</code>.</li>
+<li><code>requestShutdown()</code> — the safe trigger: non-blocking, callable <strong>from inside
+  a handler</strong>, the example's <code>/stop</code> route.</li>
+<li><code>isShuttingDown()</code> — poll the flag (e.g. in a handler loop) to stop early
+  once shutdown begins.</li>
+<li><code>shutdown()</code> — use this if <strong>not</strong> inside a hander</li>
+</ul>
+<h2>Example</h2>
+<div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="n">streamserver</span>
+
+<span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="n">isPath</span><span class="p">(</span><span class="s">&quot;/stop&quot;</span><span class="p">):</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;shutting down</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">final</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kp">true</span><span class="p">)</span>
+<span class="w">    </span><span class="n">requestShutdown</span><span class="p">()</span>
+<span class="w">  </span><span class="k">else</span><span class="p">:</span><span class="w"> </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">)</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">cfg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ServerConfig</span><span class="p">()</span>
+<span class="n">cfg</span><span class="p">.</span><span class="n">port</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">8080</span>
+<span class="n">cfg</span><span class="p">.</span><span class="n">threadCount</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">2</span>
+<span class="n">cfg</span><span class="p">.</span><span class="n">stallTimeoutMs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5000</span>
+<span class="n">cfg</span><span class="p">.</span><span class="n">loglevel</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">lvlDebug</span><span class="w"> </span>
+
+<span class="k">let</span><span class="w"> </span><span class="n">server</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">startStreamServer</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="n">handleRequest</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;config-demo&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">cfg</span><span class="p">)</span>
+
+<span class="n">server</span><span class="p">.</span><span class="n">logCallback</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">proc</span><span class="p">(</span><span class="n">level</span><span class="p">:</span><span class="w"> </span><span class="n">Level</span><span class="p">,</span><span class="w"> </span><span class="n">source</span><span class="p">,</span><span class="w"> </span><span class="n">msg</span><span class="p">:</span><span class="w"> </span><span class="nb">string</span><span class="p">)</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="n">echo</span><span class="w"> </span><span class="s">&quot;[&quot;</span><span class="p">,</span><span class="w"> </span><span class="o">$</span><span class="n">level</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;] &quot;</span><span class="p">,</span><span class="w"> </span><span class="n">source</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;: &quot;</span><span class="p">,</span><span class="w"> </span><span class="n">msg</span>
+
+<span class="n">waitForShutdown</span><span class="p">()</span>
+</code></pre></div></main></div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('div.codehilite').forEach(function (d) {
+    var b = document.createElement('button');
+    b.className = 'copy-btn';
+    b.type = 'button';
+    b.textContent = 'Copy';
+    b.title = 'Copy code to clipboard';
+    b.addEventListener('click', function () {
+      var pre = d.querySelector('pre');
+      var text = pre ? pre.innerText : d.innerText;
+      function done(ok) {
+        b.textContent = ok ? 'Copied!' : 'Select+Ctrl+C';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1200);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); },
+                                                function () { done(false); });
+      } else { done(false); }
+    });
+    d.appendChild(b);
+  });
+});
+</script>
+</body></html>
