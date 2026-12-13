@@ -1,5 +1,8 @@
 $\color{Orange}\Large{\textbf{Alpha version of Guildenstern 10 is available at version10 branch.}}$
+
 $\color{Orange}\Large{\textbf{Please checkout and test.}}$
+
+$\color{Orange}\textbf{(user guide at docs/html folder)}$
 
 # GuildenStern
 
