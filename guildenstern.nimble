@@ -1,8 +1,8 @@
-version       = "9.0.1"
+version       = "10.0.0-alpha"
 author        = "Olli"
 description   = "Modular multithreading HTTP/1.1 + WebSocket upstream server framework"
 license       = "MIT"
 
-skipDirs = @["docs", "examples"]
+skipDirs = @["docs"]
 
 requires "nim >= 2.0.0"
