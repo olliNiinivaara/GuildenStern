@@ -116,11 +116,11 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <a href="#migration-from-guildenstern-9">Migration from Guildenstern 9</a></nav>
 <main id="content"><section id="introduction" class="chapter">
 <h1>Introduction</h1>
-<p><strong>Guildenstern</strong> is an HTTP/1.1 and WebSocket server framework for Nim 2.x+ on Linux 5.19+. It is designed to run behind an
-Internet-facing reverse proxy such as Caddy, which handles things like TLS, HTTP/3,and access logging.</p>
-<p>Guildenstern allows running several servers on different ports, supporting modular monolith architectures.</p>
+<p><strong>Guildenstern</strong> is an HTTP/1.1 and WebSocket server framework for Nim 2.x+ on Linux 5.19+. It is meant to be used behind an
+Internet-facing reverse proxy such as Caddy, which can handle things like TLS, HTTP/3 and access logging.</p>
+<p>Guildenstern allows several servers serving different ports in one process, thereby supporting modular monolith architectures.</p>
 <p>Handlers are written as ordinary sequential procs. Under the hood Guildenstern
-runs them as <a href="https://github.com/ghazalialshafi/stagelane">Stagelane</a>-based continuation-passing-style (CPS) flows on multiple worker threads:
+runs them as <a href="https://github.com/ghazalialshafi/stagelane">Stagelane</a> -based continuation-passing-style (CPS) flows on multiple worker threads:
 when a handler waits for I/O, other connections on the same worker keep making
 progress, while the worker threads themselves still execute in parallel.</p>
 <p>A streamserver basically consists of one call to start the server, one request handler, and one wait for shutdown:</p>
@@ -159,7 +159,7 @@ progress, while the worker threads themselves still execute in parallel.</p>
 </section>
 <section id="requests" class="chapter">
 <h1>Requests</h1>
-<p>Every request is handed to the handler proc you pass to <code>startStreamServer</code>. The handler receives an <code>Http</code> object pointing at the
+<p>Requests arrive to the handler proc you pass to <code>startStreamServer</code>. The handler receives an <code>Http</code> object containing the
 per-request state (method, path, headers, body, response state). The <code>{.flow.}</code> pragma is required on handler procs.</p>
 <h2>Custom handler data</h2>
 <p>To give each server its own data (for example a document root
@@ -188,11 +188,9 @@ argument with <code>flowFn</code>:</p>
 
 <p><code>/</code> answers <code>A</code> on port 8080 and <code>B</code> on port 8081 (the same handler proc, but with
 different bound data for each server).</p>
-<p>Multiple leading arguments can be bound (<code>flowFn(handle, data, suffix)</code>), and
-your data type can be any type — no base type from the framework is required.</p>
+<p>Multiple leading arguments can be bound (<code>flowFn(handle, data, suffix)</code>), and data type can be any type.</p>
 <p>The custom arguments are shared by all worker threads for
-the server's lifetime, so make mutable state a <code>ref object</code> with your own
-locking/atomics.on.</p>
+the server's lifetime, so handle mutable state with techniques like locking and atomics.</p>
 <h2>Spans and the copy rule</h2>
 <p>Everything you read from a request is a <strong><code>Span</code></strong> — a non-owning <code>(ptr, len)</code>
 immutable zero-copy view into one of the server's fixed memory regions, called
@@ -330,22 +328,17 @@ auto-drained before the reply so keep-alive remains valid; a large unread body
 with an error status is skipped with <code>Connection: close</code>; a large unread body
 with a success status is treated as a handler bug and the connection is
 closed. See <a href="#startup-and-lifecycle">Lifecycle</a>.</p>
-<p>The runnable example demonstrates all three patterns — <code>/trusted</code> uses the
-<code>getBody</code> fast path (and shows the <code>ok=false</code> fallback),
-<code>/greedy</code> tries <code>getBody</code> first and falls back to streaming, and <code>/stream</code> is
-pure streaming (byte count only, no accumulation):</p>
+<p>The runnable example demonstrates all three patterns — <code>/trusted</code> uses the <code>getBody</code> fast path,
+<code>/stream</code> is pure streaming (replies byte count only),
+and <code>/greedy</code> tries <code>getBody</code> first, but falls back to <code>foreachBodyPart</code> when required</p>
 <div class="codehilite"><pre><span></span><code><span class="c"># nim c -r --mm:atomicArc -d:flowThreads example.nim</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="n">streamserver</span>
 
 <span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
 <span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="n">isPath</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;/trusted&quot;</span><span class="p">):</span>
-<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="p">(</span><span class="n">body</span><span class="p">,</span><span class="w"> </span><span class="n">ok</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">getBody</span><span class="p">(</span><span class="n">http</span><span class="p">)</span>
-<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">ok</span><span class="p">:</span>
-<span class="w">      </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;you sent &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="o">$</span><span class="n">body</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
-<span class="w">    </span><span class="k">else</span><span class="p">:</span>
-<span class="w">      </span><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">413</span>
-<span class="w">      </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;body too large for /trusted</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="n">body</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">$</span><span class="n">getBody</span><span class="p">(</span><span class="n">http</span><span class="p">)</span><span class="o">[</span><span class="mi">0</span><span class="o">]</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;you sent &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">body</span><span class="p">)</span>
 
 <span class="w">  </span><span class="k">elif</span><span class="w"> </span><span class="n">isPath</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;/stream&quot;</span><span class="p">):</span>
 <span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">total</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span>
@@ -386,8 +379,7 @@ a bodyless <code>204 No Content</code> response.</p>
   a complete response with <code>Content-Length</code> and sends <code>body</code> directly (no chunked
   framing, the body may be still be arbitrarily large).</li>
 <li><strong>Streaming / chunked reply:</strong> <code>reply(http, chunk)</code> (without the <code>final = true</code> parameter), called
-  one or more times, streams out a <code>Transfer-Encoding: chunked</code> response.
-  Using<code>reply(http, lastChunk, final = true)</code> on last call is a slight optimization, but server calls <code>finishReply(http)</code> automatically if missing.</li>
+  one or more times, streams out a <code>Transfer-Encoding: chunked</code> response.</li>
 <li><strong>Response headers:</strong> <code>setResponseHeaders(http, headers)</code> sends the status line
   and the given headers immediately and commits the response to chunked body
   framing (unless the status is 204). It must be called after the request body
@@ -404,7 +396,7 @@ a bodyless <code>204 No Content</code> response.</p>
 out. If you detect an invalid request or catch an exception during handling,
 send an error response (with <code>final = true</code>) only if
 <code>not http.responseStarted</code>; otherwise re-raise and let the server log the error
-and close the connection (an onogoing response cannot be replaced by an error response at that point).</p>
+and close the connection (an in-flight response cannot be replaced by an error response at that point).</p>
 <h2>Example</h2>
 <div class="codehilite"><pre><span></span><code><span class="c"># nim c -r --mm:atomicArc -d:flowThreads example.nim</span>
 
@@ -508,12 +500,12 @@ it scans the whole form (it does not stop early) and returns <code>""</code> whe
 <span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
 <span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">isFormData</span><span class="p">(</span><span class="n">http</span><span class="p">):</span>
 <span class="w">    </span><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">415</span>
-<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;form data expected (urlencoded or multipart)</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">final</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kp">true</span><span class="p">)</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;form data expected (urlencoded or multipart)</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
 <span class="w">    </span><span class="k">return</span>
 <span class="w">  </span><span class="kd">var</span><span class="w"> </span><span class="n">summary</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">&quot;&quot;</span>
 <span class="w">  </span><span class="n">foreachFormField</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="p">,</span><span class="w"> </span><span class="n">value</span><span class="p">):</span>
 <span class="w">    </span><span class="n">summary</span><span class="p">.</span><span class="n">add</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;=&quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">value</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;, &quot;</span>
-<span class="w">  </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;form fields: &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">summary</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">final</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kp">true</span><span class="p">)</span>
+<span class="w">  </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;form fields: &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">summary</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="s">&quot;</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
 
 <span class="n">startStreamServer</span><span class="p">(</span><span class="mi">8080</span><span class="p">,</span><span class="w"> </span><span class="n">handleRequest</span><span class="p">)</span>
 <span class="n">waitForShutdown</span><span class="p">()</span>
@@ -655,23 +647,14 @@ curl<span class="w"> </span>-s<span class="w"> </span>-i<span class="w"> </span>
 </code></pre></div>
 
 <h2>Folderserver (the <code>streamserver</code> binary)</h2>
-<p><code>streamserver</code> run as a program is a loopback-only (<code>127.0.0.1</code>) read-only file
+<p><code>streamserver</code> file can be compiled and run as a program. It then acts as a loopback-only read-only file
 browser for the directory it was started from — intended for internal testing
-and browsing (production directory serving belongs to your reverse proxy,
-e.g. Caddy).</p>
+and browsing (static file serving in production belongs to your reverse proxy).</p>
 <ul>
-<li><code>GET /</code> and every subdirectory always show an HTML listing (directories
-  first, then files, with size/mtime; <code>index.html</code> is just another clickable
-  file), with <code>../</code> parent links and URL-encoded names; nested paths like
-  <code>GET /sub/file.txt</code> are served.</li>
-<li>Files are served via <code>replyFile</code> with <code>Cache-Control: no-store</code> and an
-  extension-based <code>Content-Type</code> map (no content sniffing): common text/code
-  extensions (<code>.md</code>, <code>.nim</code>, <code>.cfg</code>, <code>.log</code>, ...) are <code>text/plain</code> so the
-  browser displays them inline instead of downloading; <code>.svg</code>/images/PDF and
-  common audio/video/fonts are mapped; unknown extensions stay
-  <code>application/octet-stream</code>. Range requests work (<code>206</code>/<code>416</code>).</li>
-<li><code>/stop</code> shuts the server down; non-GET methods get <code>405</code>. Traversal paths
-  (<code>..</code>, encoded variants) get <code>400</code>.</li>
+<li><code>GET /</code> and every subdirectory show a file listing (directories
+  first)</li>
+<li>Files are served via <code>replyFile</code> with <code>Cache-Control: no-store</code> and a file extension-based <code>Content-Type</code></li>
+<li><code>/stop</code> shuts the server down</li>
 </ul>
 </section>
 <section id="startup-and-lifecycle" class="chapter">
@@ -680,7 +663,6 @@ e.g. Caddy).</p>
 <p>The basic call is:</p>
 <div class="codehilite"><pre><span></span><code><span class="kd">var</span><span class="w"> </span><span class="n">cfg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ServerConfig</span><span class="p">()</span><span class="w">          </span><span class="c"># optional; defaults are fine for a quick start</span>
 <span class="k">let</span><span class="w"> </span><span class="n">srv</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">startStreamServer</span><span class="p">(</span><span class="mi">8080</span><span class="p">,</span><span class="w"> </span><span class="n">handleRequest</span><span class="p">,</span><span class="w"> </span><span class="n">cfg</span><span class="p">)</span>
-<span class="n">waitForShutdown</span><span class="p">()</span>
 </code></pre></div>
 
 <p><code>startStreamServer(port, handler[, cfg])</code> allocates and starts the worker
@@ -767,11 +749,13 @@ WebSocket-specific knobs).</p>
 an empty <code>host</code> defaults to <code>"0.0.0.0"</code> and an empty <code>name</code> is derived from the
 effective port.</p>
 <p>At start the config is validated, invalid values raise
-<code>ValueError</code> before workers spawn:
-- port out of range
-- <code>reaperTickMs &gt; stallTimeoutMs</code>
-- <code>reaperTickMs &gt; requestTimeoutSec*1000</code>
-- <code>memoryWaitTimeoutMs &gt; stallTimeoutMs</code></p>
+<code>ValueError</code> before workers spawn:</p>
+<ul>
+<li>port out of range</li>
+<li><code>reaperTickMs &gt; stallTimeoutMs</code></li>
+<li><code>reaperTickMs &gt; requestTimeoutSec*1000</code></li>
+<li><code>memoryWaitTimeoutMs &gt; stallTimeoutMs</code></li>
+</ul>
 <p>The server stores its own copy of the config;
 changes to the object after start do not affect a running server.</p>
 <h2>Reference</h2>
@@ -862,14 +846,33 @@ changes to the object after start do not affect a running server.</p>
 </tbody>
 </table>
 <h3>Runtime fields</h3>
-<p>| <code>logCallback</code> | nil |  custom log handler. See the Logging section below. |
-| <code>loadedConfigPaths</code> | <code>@[]</code> | config files applied to this server, in order. |</p>
+<table>
+<thead>
+<tr>
+<th>Config parameter</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>logCallback</code></td>
+<td>nil</td>
+<td>custom log handler. See the Logging section below.</td>
+</tr>
+<tr>
+<td><code>loadedConfigPaths</code></td>
+<td><code>@[]</code></td>
+<td>config files applied to this server, in order.</td>
+</tr>
+</tbody>
+</table>
 <h3>Notes</h3>
 <ul>
 <li>Setting pool sizing is a memory-vs-speed tradeoff: 3200 × 16 KiB ≈ 50 MiB per
   server, and up to <code>memoryPoolSize</code> requests can be in flight at once.</li>
-<li>Compile-time constants can be overridden with_
-  <code>--d: tickintervalms</code> for <code>reaperTickMs</code> and <code>--d: shutdownwaittime</code></li>
+<li>Compile-time constants can be overridden with
+ <code>--d: tickintervalms</code> for <code>reaperTickMs</code> and <code>--d: shutdownwaittime</code></li>
 </ul>
 <h2>Reading config from files (layered)</h2>
 <p><code>loadServerConfig([config1, config2, config3, ...])</code> starts from defaults and applies config values from files in
@@ -877,8 +880,7 @@ order — <strong>later files override earlier values</strong> field-by-field, a
 as they were.
 A successfully parsed file path is appended to <code>cfg.loadedConfigPaths</code> in load
 order.</p>
-<p><code>saveServerConfig(path, cfg)</code> writes the full serializable config (including
-<code>port</code>, <code>host</code>, <code>name</code>, all tuning knobs) as a file for <code>loadServerConfig</code> to read.</p>
+<p><code>saveServerConfig(path, cfg)</code> writes the full serializable config as a file for <code>loadServerConfig</code> to read.</p>
 <p>Command-line helper: <code>configPathsFromCommandLine()</code> /
 <code>loadServerConfigFromCommandLine()</code> parse repeated <code>--config PATH</code> and
 <code>--config=PATH</code> options in order (unrelated args are ignored; a missing value
@@ -890,13 +892,12 @@ line per file in load order.</p>
 <div class="codehilite"><pre><span></span><code># base.cfg (shared)
 memoryPoolSize = 3200
 loglevel = debug
+stallTimeoutMs = 10000
 
 # server.cfg (per instance)
 name = api
 port = 7070
-host = 127.0.0.1
 threadCount = 4
-stallTimeoutMs = 10000
 </code></pre></div>
 
 <div class="codehilite"><pre><span></span><code><span class="kd">var</span><span class="w"> </span><span class="n">cfg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">loadServerConfig</span><span class="p">(</span><span class="o">[</span><span class="s">&quot;base.cfg&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;server.cfg&quot;</span><span class="o">]</span><span class="p">)</span>
@@ -1042,7 +1043,7 @@ socket buffer size are WS config knobs (see <a href="#configuration">Configurati
 <tbody>
 <tr>
 <td><code>wsSend(ws, data, binary = false): bool</code></td>
-<td>Send one data message to this connection. <strong>Any thread may call.</strong> Returns <code>false</code> if the connection is closed, the lane ring is full, or the memory pool is empty (the message is dropped; no blocking). Large payloads are split into slot-sized continuation frames internally.</td>
+<td>Send one data message to this connection. Returns <code>false</code> if the connection is closed, the lane ring is full, or the memory pool is empty (the message is dropped; no blocking). Large payloads are split into slot-sized continuation frames internally.</td>
 </tr>
 <tr>
 <td><code>wsSendTo(srv, targets, data, binary = false, exclude = nil): int</code></td>
@@ -1274,19 +1275,13 @@ available as <code>ws.closeCause</code> and <code>ws.closeDetail</code>:</p>
 </tr>
 </tbody>
 </table>
-<p>Normal closes (<code>wcPeerClosed</code>, <code>wcServerClosed</code>, <code>wcRejected</code>) log at debug;
-abnormal drops/log errors at notice/warn. The <code>wsRecv</code> loop returns a <code>wmClose</code>
-message on peer close (with the close code in <code>m.data</code>), EOF, protocol error,
-server shutdown, or after <code>wsClose(ws)</code>; protocol violations also send the
-corresponding close frame (1002/1007/1009).</p>
 <h2>Keepalive</h2>
 <p>The server pings WebSocket connections that have been idle for
 <code>wsPingIntervalSec</code> (default 32, <code>0</code> = off). Any inbound
 traffic refreshes liveness.</p>
 <ul>
-<li>The configured interval is rounded <strong>down</strong> to a multiple of the reaper tick
-  (<code>reaperTickMs</code>, default 4000 ms; minimum one tick), so pings are sent on
-  reaper ticks.</li>
+<li>Internally pings are sent on
+  reaper ticks, so the configured interval is rounded down to a multiple of the reaper tick</li>
 <li>A ping that receives no inbound traffic for <code>~2 × effective ping interval</code>
   drops the connection with <code>wcNoPong</code>. Any inbound bytes (PONG,
   data or control frame) clear the outstanding ping, so a live peer cannot be
@@ -1302,7 +1297,7 @@ traffic refreshes liveness.</p>
 <li>A connection whose outbound lane stays full longer than
   <code>wsSlowClientGraceSec</code> (default 10 s) is shut down with <code>wcSlowClient</code>, so a
   stalled receiver cannot pin memory slots forever.</li>
-<li>Shutdown is process-wide like streamserver: <strong>SIGINT/SIGTERM</strong> or
+<li>Shutdown is process-wide like streamserver: SIGINT/SIGTERM or
   <code>requestShutdown()</code> stops listeners, cancels parked sessions/websockets and
   sends a <strong>close 1001</strong> frame to live websocket connections; <code>waitForShutdown()</code>
   in main joins workers (bounded by the compile-time <code>shutdownwaittime</code>,
@@ -1348,9 +1343,7 @@ traffic refreshes liveness.</p>
 <section id="configuration" class="chapter">
 <h1>WebSocket configuration</h1>
 <p><code>WsServerConfig</code> extends <a href="#configuration-and-operations"><code>ServerConfig</code></a> with three
-WebSocket-specific knobs. All values <code>&lt;= 0</code> mean "use the default", except
-<code>wsPingIntervalSec = 0</code>, which disables keepalive pinging. Socket buffering is
-inherited as <code>sndBufKb</code> (see below).</p>
+WebSocket-specific fields:</p>
 <table>
 <thead>
 <tr>
@@ -1373,18 +1366,18 @@ inherited as <code>sndBufKb</code> (see below).</p>
 <tr>
 <td><code>wsPingIntervalSec</code></td>
 <td><code>32</code></td>
-<td>Keepalive ping interval in seconds; <code>0</code> disables pinging, <code>&lt; 0</code> resets to default. The effective interval is rounded <strong>down</strong> to a multiple of the reaper tick (<code>reaperTickMs</code>, minimum one tick). A ping left unanswered for ~2 effective intervals drops the peer (<code>wcNoPong</code>); any inbound bytes clear the outstanding ping. See <a href="#lifecycle">Lifecycle</a>.</td>
+<td>Keepalive ping interval in seconds; <code>0</code> disables pinging, <code>&lt; 0</code> resets to default. The effective interval is rounded down to a multiple of the reaper tick. A ping left unanswered for ~2 effective intervals drops the peer (<code>wcNoPong</code>); any inbound bytes clear the outstanding ping. See <a href="#lifecycle">Lifecycle</a>.</td>
 </tr>
 </tbody>
 </table>
-<p>WS overrides one inherited base default: <code>memoryWaitReplyCode</code> is forced to <code>503</code>
-  (Service Unavailable) by <code>initWsConfig</code>. Also, 
+<p>WS overrides <code>memoryWaitReplyCode</code> to <code>503</code>
+  (Service Unavailable) by <code>initWsConfig</code> and
   <code>sndBufKb &lt; 0</code> resolves to <strong>64 KiB</strong> for WS.</p>
 <h2>No dedicated load/save</h2>
 <p>The config helpers (<code>loadServerConfig</code>,
 <code>loadServerConfigFromCommandLine</code>, <code>saveServerConfig</code>) currently load/save the
 <strong>base <code>ServerConfig</code> keys only</strong>. <code>WsServerConfig</code> has no dedicated loader, so
-the three WS-specific knobs are code-only.</p>
+the three WS-specific fields are code-only.</p>
 <h2>Logging</h2>
 <p>Logging works the same as in streamserver; see <a href="#configuration-and-operations">Configuration and operations</a>.</p>
 <h2>Example</h2>
@@ -1560,17 +1553,17 @@ common one-to-one rewrites.</p>
 </code></pre></div>
 
 <p><strong>Now:</strong></p>
-<div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="n">streamserver</span>
-<span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
-<span class="w">  </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;hello world</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">)</span>
+<div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="n">guildenstern</span><span class="o">/</span><span class="n">streamserver</span>
+<span class="k">proc</span><span class="w"> </span><span class="nf">handleRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="n">reply</span><span class="w"> </span><span class="s">&quot;hello world&quot;</span><span class="p">)</span>
 <span class="n">startStreamServer</span><span class="p">(</span><span class="mi">8080</span><span class="p">,</span><span class="w"> </span><span class="n">handleRequest</span><span class="p">)</span>
 <span class="n">waitForShutdown</span><span class="p">()</span>
 </code></pre></div>
 
 <ul>
-<li><code>dispatcher</code> / <code>epolldispatcher</code> are gone; servers are io_uring-native.</li>
+<li><code>dispatcher</code> / <code>epolldispatcher</code> are gone; servers are io_uring-native</li>
 <li><code>newHttpServer()</code> + <code>start()</code>  becomes <code>startStreamServer()</code></li>
-<li><code>joinThread()</code> becomes <code>waitForShutdown()</code>.</li>
+<li>Handlers require the <code>{.flow.}</code> pragma</li>
+<li><code>joinThread()</code> becomes <code>waitForShutdown()</code></li>
 </ul>
 <h2>Configuration instead of constructor/start arguments</h2>
 <p><strong>Previously:</strong></p>
@@ -1581,21 +1574,13 @@ common one-to-one rewrites.</p>
 
 <p><strong>Now:</strong></p>
 <div class="codehilite"><pre><span></span><code><span class="kd">var</span><span class="w"> </span><span class="n">cfg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ServerConfig</span><span class="p">()</span>
-<span class="n">cfg</span><span class="p">.</span><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">&quot;my-server&quot;</span>
 <span class="n">cfg</span><span class="p">.</span><span class="n">loglevel</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">lvlInfo</span>
 <span class="n">cfg</span><span class="p">.</span><span class="n">threadCount</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">20</span>
 <span class="n">startStreamServer</span><span class="p">(</span><span class="mi">5051</span><span class="p">,</span><span class="w"> </span><span class="n">handleGet</span><span class="p">,</span><span class="w"> </span><span class="n">cfg</span><span class="p">)</span>
 </code></pre></div>
 
-<ul>
-<li><code>loglevel</code>, <code>headerfields</code>, <code>contenttype = NoBody|Streaming|Compact</code>,
-  <code>threadpoolsize</code>, and the worker-count argument to <code>start</code> are gone.</li>
-<li>Headers are always available through <code>getHeaderData</code>; body handling is chosen
-  per request with <code>getBody</code> / <code>foreachBodyPart</code>.</li>
-<li>The old per-thread <code>server.port</code> global is now a server field (<code>srv.port</code>) or
-  <code>http.server.port</code>;</li>
-</ul>
-<h2>Handler shape and request globals</h2>
+<p><code>contenttype = NoBody|Streaming|Compact</code> is gone; body handling is chosen per request with <code>getBody</code> / <code>foreachBodyPart</code></p>
+<h2>Requests</h2>
 <p><strong>Previously:</strong></p>
 <div class="codehilite"><pre><span></span><code><span class="k">proc</span><span class="w"> </span><span class="nf">handleGet</span><span class="p">()</span><span class="w"> </span><span class="o">=</span>
 <span class="w">  </span><span class="n">echo</span><span class="w"> </span><span class="s">&quot;method: &quot;</span><span class="p">,</span><span class="w"> </span><span class="n">getMethod</span><span class="p">()</span>
@@ -1614,55 +1599,19 @@ common one-to-one rewrites.</p>
 </code></pre></div>
 
 <ul>
-<li>Handlers require the <code>{.flow.}</code> pragma and take <code>http: Http</code> (or
-  <code>ws: WsConn</code>).</li>
+<li>Handlers take <code>http: Http</code> (or <code>ws: WsConn</code>) context object</li>
+<li><code>server</code> inside a handler is now <code>http.server</code></li>
 <li><code>getMethod()</code>, <code>getUri()</code>, <code>getBody()</code>, <code>reply(...)</code>, etc. no longer use
-  ambient globals; pass <code>http</code> explicitly.</li>
+  ambient globals; pass <code>http</code> explicitly</li>
 <li><code>getUri()</code> became <code>getPath(http)</code> (returns the raw target including <code>?query</code>);
-  use <code>isPath(http, ...)</code> for exact matches or <code>startsPath(http, ...)</code> for prefixes.</li>
+  use <code>isPath(http, ...)</code> for exact matches or <code>startsPath(http, ...)</code> for prefixes</li>
 <li><code>http.headers.getOrDefault("x")</code> became <code>$getHeaderData(http, "x")</code>; header
-  names are case-insensitive.</li>
+  names are case-insensitive</li>
 <li><code>Http200</code>, <code>Http303</code>, etc. constants are gone: assign the
   numeric status to <code>http.responsecode</code> before the first reply. The default is
-  <code>200</code>.</li>
+  <code>200</code></li>
 </ul>
-<h2>Replies: one-shot vs chunked</h2>
-<p><strong>Previously:</strong></p>
-<div class="codehilite"><pre><span></span><code><span class="n">reply</span><span class="w"> </span><span class="s2">&quot;&quot;&quot;</span><span class="s">&lt;!doctype html&gt;...</span><span class="s2">&quot;&quot;&quot;</span>
-<span class="n">reply</span><span class="p">(</span><span class="n">Http303</span><span class="p">,</span><span class="w"> </span><span class="o">[</span><span class="s">&quot;location: &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">origin</span><span class="o">]</span><span class="p">)</span>
-</code></pre></div>
-
-<p><strong>Now:</strong></p>
-<div class="codehilite"><pre><span></span><code><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">303</span>
-<span class="n">setResponseHeaders</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="o">[</span><span class="p">(</span><span class="s">&quot;Location&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">origin</span><span class="p">)</span><span class="o">]</span><span class="p">)</span>
-<span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;&quot;&quot;</span><span class="s">&lt;!doctype html&gt;...</span><span class="s2">&quot;&quot;&quot;</span><span class="p">,</span><span class="w"> </span><span class="kp">true</span><span class="p">)</span>
-</code></pre></div>
-
-<ul>
-<li>Every reply takes <code>http</code> as its first argument.</li>
-<li><code>final = true</code> on the first <code>reply</code> sends a one-shot <code>Content-Length</code> response.
-  Calling <code>reply(http, chunk)</code> without <code>final = true</code> streams chunked; a final
-  <code>reply(http, lastChunk, final = true)</code> closes the stream.</li>
-<li><code>replyStartChunked</code> / <code>replyContinueChunked</code> / <code>replyFinishChunked</code> are gone:</li>
-</ul>
-<p><strong>Previously:</strong>
-  <code>nim
-  if not replyStartChunked(): return
-  for chunk in chunks:
-    if not replyContinueChunked(chunk): break
-  replyFinishChunked()</code></p>
-<p><strong>Now:</strong>
-  <code>nim
-  for chunk in chunks:
-    reply(http, chunk)
-  reply(http, "", final = true)   # or let the server auto-finish on handler return</code>
-- Response headers use <code>[("Name", "value"), ...]</code> tuples with
-  <code>setResponseHeaders(http, headers)</code> (or extra <code>headers</code> on <code>replyFile</code>), not
-  the old <code>"name: value"</code> string arrays. <code>setResponseHeaders</code> must be called
-  before the first <code>reply</code> and after the request body is consumed.
-- Use <code>close(http)</code> instead of <code>closeSocket()</code> when you need to close a
-  connection explicitly after replying.</p>
-<h2>Reading the request body</h2>
+<h2>Reading the body</h2>
 <p><strong>Previously:</strong></p>
 <div class="codehilite"><pre><span></span><code><span class="k">let</span><span class="w"> </span><span class="n">body</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">getBody</span><span class="p">()</span>
 <span class="c"># or a non-blocking state machine:</span>
@@ -1677,24 +1626,59 @@ common one-to-one rewrites.</p>
 
 <p><strong>Now:</strong></p>
 <div class="codehilite"><pre><span></span><code><span class="c"># whole body fits in one slot:</span>
-<span class="k">let</span><span class="w"> </span><span class="p">(</span><span class="n">body</span><span class="p">,</span><span class="w"> </span><span class="n">ok</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">getBody</span><span class="p">(</span><span class="n">http</span><span class="p">)</span><span class="w">       </span><span class="c"># body is a Span, ok=false if too large</span>
+<span class="k">let</span><span class="w"> </span><span class="n">body</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">$</span><span class="n">getBody</span><span class="p">(</span><span class="n">http</span><span class="p">)</span><span class="o">[</span><span class="mi">0</span><span class="o">]</span>
 
 <span class="c"># any size, streamed slot-by-slot:</span>
 <span class="n">foreachBodyPart</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">part</span><span class="p">):</span>
-<span class="w">  </span><span class="c"># copy with $part if you need the bytes later</span>
-<span class="w">  </span><span class="k">discard</span><span class="w"> </span><span class="o">$</span><span class="n">part</span>
+<span class="w">   </span><span class="n">body</span><span class="w"> </span><span class="o">&amp;=</span><span class="w"> </span><span class="o">$</span><span class="n">part</span>
 </code></pre></div>
 
 <ul>
 <li><code>getBody(http)</code> returns <code>(body: Span, ok: bool)</code>, not a <code>string</code>; use <code>$body</code>
-  or <code>$part</code> to copy a span.</li>
+  or <code>$part</code> to copy a span</li>
 <li><code>receiveStream()</code>'s <code>TryAgain</code>/<code>Fail</code>/<code>Progress</code>/<code>Complete</code> states and
-  <code>server.suspend(ms)</code> are gone. <code>foreachBodyPart</code> parks the flow automatically
-  and raises <code>SocketError</code> on a mid-body disconnect; use <code>delay(ms)</code> for an
-  explicit flow wait.</li>
+  <code>server.suspend(ms)</code> are gone</li>
+<li><code>foreachBodyPart</code> parks the flow automatically
+  and raises <code>SocketError</code> on a mid-body disconnect</li>
+<li>use <code>delay(ms)</code> for an explicit flow wait</li>
 <li>The server-wide <code>contenttype = NoBody|Streaming|Compact</code> setting is gone; use
-  <code>getBody</code> or <code>foreachBodyPart</code> in the handler.</li>
+  <code>getBody</code> or <code>foreachBodyPart</code> in the handler</li>
 </ul>
+<h2>Responses</h2>
+<h3>One-shot replies</h3>
+<p><code>final = true</code> on the first <code>reply</code> sends a one-shot <code>Content-Length</code> response.</p>
+<p><strong>Previously:</strong></p>
+<div class="codehilite"><pre><span></span><code><span class="n">reply</span><span class="w"> </span><span class="s2">&quot;&quot;&quot;</span><span class="s">&lt;!doctype html&gt;...</span><span class="s2">&quot;&quot;&quot;</span>
+<span class="n">reply</span><span class="p">(</span><span class="n">Http303</span><span class="p">,</span><span class="w"> </span><span class="o">[</span><span class="s">&quot;location: &quot;</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">origin</span><span class="o">]</span><span class="p">)</span>
+</code></pre></div>
+
+<p><strong>Now:</strong></p>
+<div class="codehilite"><pre><span></span><code><span class="n">http</span><span class="p">.</span><span class="n">responsecode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">303</span>
+<span class="n">setResponseHeaders</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="o">[</span><span class="p">(</span><span class="s">&quot;Location&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">origin</span><span class="p">)</span><span class="o">]</span><span class="p">)</span>
+<span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;&quot;&quot;</span><span class="s">&lt;!doctype html&gt;...</span><span class="s2">&quot;&quot;&quot;</span><span class="p">,</span><span class="w"> </span><span class="kp">true</span><span class="p">)</span>
+</code></pre></div>
+
+<h3>Chunked replies</h3>
+<p>Calling <code>reply(http, chunk)</code> without <code>final = true</code> streams chunked.</p>
+<p><strong>Previously:</strong></p>
+<div class="codehilite"><pre><span></span><code><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">replyStartChunked</span><span class="p">():</span><span class="w"> </span><span class="k">return</span>
+<span class="k">for</span><span class="w"> </span><span class="n">chunk</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="n">chunks</span><span class="p">:</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">replyContinueChunked</span><span class="p">(</span><span class="n">chunk</span><span class="p">):</span><span class="w"> </span><span class="k">break</span>
+<span class="n">replyFinishChunked</span><span class="p">()</span>
+</code></pre></div>
+
+<p><strong>Now:</strong></p>
+<div class="codehilite"><pre><span></span><code><span class="k">for</span><span class="w"> </span><span class="n">chunk</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="n">chunks</span><span class="p">:</span><span class="w"> </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">chunk</span><span class="p">)</span>
+</code></pre></div>
+
+<h3>Response headers</h3>
+<p>use <code>[("Name", "value"), ...]</code> tuples with
+  <code>setResponseHeaders(http, headers)</code> (or extra <code>headers</code> on <code>replyFile</code>), not
+  the old <code>"name: value"</code> string arrays. <code>setResponseHeaders</code> must be called
+  before the first <code>reply</code> and after the request body is consumed.</p>
+<h3>Closing</h3>
+<p>Use <code>close(http)</code> instead of <code>closeSocket()</code> when you need to close a
+  connection explicitly after replying.</p>
 <h2>Forms and multipart uploads</h2>
 <p><strong>Previously:</strong></p>
 <div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="n">guildenstern</span><span class="o">/[</span><span class="n">httpserver</span><span class="p">,</span><span class="w"> </span><span class="n">multipartserver</span><span class="o">]</span>
@@ -1746,11 +1730,8 @@ common one-to-one rewrites.</p>
 <p><strong>Now:</strong></p>
 <div class="codehilite"><pre><span></span><code><span class="k">proc</span><span class="w"> </span><span class="nf">onRequest</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="n">Http</span><span class="p">)</span><span class="w"> </span><span class="sx">{.flow.}</span><span class="w"> </span><span class="o">=</span>
 <span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="n">isPath</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;/stop&quot;</span><span class="p">):</span>
-<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;stop</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">final</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kp">true</span><span class="p">)</span>
-<span class="w">    </span><span class="n">requestShutdown</span><span class="p">()</span><span class="w">          </span><span class="c"># non-blocking; waitForShutdown() joins in main</span>
-
-<span class="c"># no onCloseSocketCallback: use try/finally in the handler</span>
-<span class="c"># (for WebSockets, read ws.closeCause / ws.closeDetail after the loop)</span>
+<span class="w">    </span><span class="n">reply</span><span class="p">(</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;stop&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="n">requestShutdown</span><span class="p">()</span>
 <span class="n">waitForShutdown</span><span class="p">()</span>
 </code></pre></div>
 
@@ -1760,7 +1741,6 @@ common one-to-one rewrites.</p>
 <li><code>onCloseSocketCallback</code>/<code>onLost</code> are gone. For HTTP connections use a
   <code>finally</code> block in the handler; for WebSockets inspect <code>ws.closeCause</code> and
   <code>ws.closeDetail</code> after the <code>while ws.open:</code> loop.</li>
-<li><code>server.port</code> inside a handler is now <code>http.server.port</code></li>
 </ul>
 <h2>WebSocket server: all callbacks in one flow handler</h2>
 <p><strong>Previously:</strong></p>
@@ -1782,21 +1762,21 @@ common one-to-one rewrites.</p>
 <span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">ws</span><span class="p">.</span><span class="n">getPath</span><span class="p">().</span><span class="n">startsWith</span><span class="p">(</span><span class="s">&quot;/ws&quot;</span><span class="p">):</span>
 <span class="w">    </span><span class="n">rejectUpgrade</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="mi">404</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;no websocket here&quot;</span><span class="p">)</span>
 <span class="w">    </span><span class="k">return</span>
-<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">isUpgradeRequest</span><span class="p">(</span><span class="n">ws</span><span class="p">):</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="n">isUpgradeRequest</span><span class="p">(</span><span class="n">ws</span><span class="p">):</span><span class="w">     </span><span class="c"># was onUpgradeRequest</span>
 <span class="w">    </span><span class="n">rejectUpgrade</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="mi">400</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;expected a websocket upgrade request&quot;</span><span class="p">)</span>
 <span class="w">    </span><span class="k">return</span>
 <span class="w">  </span><span class="k">try</span><span class="p">:</span>
-<span class="w">    </span><span class="n">acceptUpgrade</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span>
+<span class="w">    </span><span class="n">acceptUpgrade</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span><span class="w">              </span><span class="c"># was onUpgradeRequest</span>
 <span class="w">  </span><span class="k">except</span><span class="w"> </span><span class="n">ValueError</span><span class="p">:</span>
 <span class="w">    </span><span class="k">return</span>
 
 <span class="w">  </span><span class="n">wsSend</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;hi&quot;</span><span class="p">)</span><span class="w">                 </span><span class="c"># was afterUpgradeRequest</span>
-<span class="w">  </span><span class="k">while</span><span class="w"> </span><span class="n">ws</span><span class="p">.</span><span class="n">open</span><span class="p">:</span>
-<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="n">m</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">wsRecv</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span><span class="w">             </span><span class="c"># was getMessage()/isMessage()</span>
+<span class="w">  </span><span class="k">while</span><span class="w"> </span><span class="n">ws</span><span class="p">.</span><span class="n">open</span><span class="p">:</span><span class="w">                   </span><span class="c"># was onMessage</span>
+<span class="w">    </span><span class="k">let</span><span class="w"> </span><span class="n">m</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">wsRecv</span><span class="p">(</span><span class="n">ws</span><span class="p">)</span><span class="w">             </span><span class="c"># was getMessage()</span>
 <span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">kind</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">wmClose</span><span class="p">:</span><span class="w"> </span><span class="k">break</span>
-<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">data</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="s">&quot;hallo&quot;</span><span class="p">:</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">data</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="s">&quot;hallo&quot;</span><span class="p">:</span><span class="w">          </span><span class="c"># was isMessage()</span>
 <span class="w">      </span><span class="n">wsSend</span><span class="p">(</span><span class="n">ws</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;hello&quot;</span><span class="p">)</span>
-<span class="w">  </span><span class="c"># was onLost: reason is on the connection now</span>
+<span class="w">                                   </span><span class="c"># was onLost:</span>
 <span class="w">  </span><span class="n">echo</span><span class="w"> </span><span class="s">&quot;closed: &quot;</span><span class="p">,</span><span class="w"> </span><span class="n">ws</span><span class="p">.</span><span class="n">closeCause</span><span class="p">,</span><span class="w"> </span><span class="s">&quot; / &quot;</span><span class="p">,</span><span class="w"> </span><span class="n">ws</span><span class="p">.</span><span class="n">closeDetail</span>
 
 <span class="kd">var</span><span class="w"> </span><span class="n">cfg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">WsServerConfig</span><span class="p">()</span>
@@ -1815,7 +1795,7 @@ common one-to-one rewrites.</p>
 <li><code>wsserver.sendClose(socket, code)</code> becomes <code>wsClose(ws, code)</code>.</li>
 <li><code>onLost</code> cleanup moves after the receive loop (or into <code>finally</code>); close
   reason is <code>ws.closeCause</code>/<code>ws.closeDetail</code>.</li>
-<li><code>thesocket</code> is replaced by the <code>WsConn</code>; use <code>ws.fd</code> for logging if needed.</li>
+<li><code>thesocket</code> is replaced by the <code>WsConn</code>; use <code>ws.fd</code> for logging the socket if needed.</li>
 </ul>
 <h2>WebSocket broadcast and multicast</h2>
 <p><strong>Previously:</strong></p>
@@ -1829,11 +1809,9 @@ common one-to-one rewrites.</p>
 <div class="codehilite"><pre><span></span><code><span class="kd">var</span><span class="w"> </span><span class="n">clients</span><span class="p">:</span><span class="w"> </span><span class="nb">seq</span><span class="o">[</span><span class="n">WsConn</span><span class="o">]</span>
 <span class="kd">var</span><span class="w"> </span><span class="n">clientsLock</span><span class="p">:</span><span class="w"> </span><span class="n">Lock</span><span class="w">          </span><span class="c"># protect the list if mutated from handlers</span>
 <span class="k">let</span><span class="w"> </span><span class="n">sent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">wsSendTo</span><span class="p">(</span><span class="n">srv</span><span class="p">,</span><span class="w"> </span><span class="n">clients</span><span class="p">,</span><span class="w"> </span><span class="n">msg</span><span class="p">)</span><span class="w">   </span><span class="c"># returns how many were enqueued</span>
-<span class="c"># or, for all registered connections:</span>
-<span class="k">discard</span><span class="w"> </span><span class="n">wsBroadcast</span><span class="p">(</span><span class="n">srv</span><span class="p">,</span><span class="w"> </span><span class="n">msg</span><span class="p">,</span><span class="w"> </span><span class="n">exclude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ws</span><span class="p">)</span>
 
 <span class="c"># no failedsockets: closed/full targets are skipped by wsSendTo/wsBroadcast;</span>
-<span class="c"># remove dead connections when their handler loop ends</span>
+<span class="c"># remove dead connections from list when their handler loop ends</span>
 </code></pre></div>
 
 <ul>
