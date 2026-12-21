@@ -14,10 +14,55 @@ const autoDrainSlots* = 2             ## auto-drain in reply() covers bodies up 
 
 type
   SocketError* = object of IOError
+  PeerGoneError* = object of SocketError
+    ## peer reset/EOF/broken pipe — normal close, lvlDebug, no burst.
+  ClientProtocolError* = object of SocketError
+    ## malformed or oversized client input — client's fault, no burst.
   HandlerBug* = object of SocketError
     ## reply()/replyFile() called before the whole request body was read —
     ## already logged at lvlWarn at the raise site; session flows close the
     ## conn on this WITHOUT logging it again (no double report).
+
+proc peerGoneCode(code: int): bool =
+  code == int(ECONNRESET) or code == int(EPIPE) or code == int(ECONNABORTED) or
+    code == int(ENOTCONN) or code == int(ETIMEDOUT)
+
+proc errnoName(code: int): string =
+  case code
+  of int(ECONNRESET): "ECONNRESET"
+  of int(EPIPE): "EPIPE"
+  of int(ECONNABORTED): "ECONNABORTED"
+  of int(ENOTCONN): "ENOTCONN"
+  of int(ETIMEDOUT): "ETIMEDOUT"
+  else: ""
+
+proc ioErrorDetail*(r: int): string =
+  ## Human-readable detail for a negative ring result (e.g. -104).
+  let code = -r
+  let name = errnoName(code)
+  let msg = osErrorMsg(OSErrorCode(code))
+  if name.len > 0: name & " (" & msg & ")" else: "errno " & $code & " (" & msg & ")"
+
+proc raiseIoCode(code: OSErrorCode) {.noreturn.} =
+  if peerGoneCode(int(code)):
+    raise newException(PeerGoneError, osErrorMsg(code))
+  raiseOSError(code)
+
+proc raiseIoResult(r: int) {.noreturn.} =
+  raiseIoCode(OSErrorCode(-r))
+
+proc classifyFailure*(e: ref Exception, fromHandler = false): FailureKind =
+  ## Shared failure taxonomy for session loops. Typed errors win; otherwise
+  ## location (handler vs server plumbing) decides handler-error vs server-Io.
+  if e of PeerGoneError: return fkPeerGone
+  if e of ClientProtocolError: return fkClientProtocol
+  if e of HandlerBug: return fkHandlerBug
+  if e of CancelledError: return fkCancelled
+  if e of OSError:
+    let oe = cast[OSError](e)
+    if peerGoneCode(int(oe.errorCode)): return fkPeerGone
+    return (if fromHandler: fkHandlerError else: fkServerIo)
+  if fromHandler: fkHandlerError else: fkServerIo
 
 const
   MSG_DONTWAIT* = when defined(macosx): 0x80.cint else: 0x40.cint
@@ -40,7 +85,7 @@ proc sendToSocket(fd: SocketHandle, data: ptr UncheckedArray[char], len: int, fl
     let r = ringSend(int(fd), unsafeAddr data[off], len - off)
     if r >= 0: off += r
     elif r == -EINTR: continue
-    else: raiseOSError(OSErrorCode(-r))
+    else: raiseIoResult(r)
 
 const finishChunked = "0\c\L\c\L"
 
@@ -167,10 +212,10 @@ proc prepareBodyForReply(http: Http): bool {.flow.} =
       http.bodyReceived += r
       stallTouch(http.server, http)
     elif r == 0:
-      raise newException(SocketError, "peer closed mid-body: " & $http.bodyReceived &
+      raise newException(PeerGoneError, "peer closed mid-body: " & $http.bodyReceived &
                          "/" & $http.contentlen & " bytes")
     else:
-      raiseOSError(OSErrorCode(-r))
+      raiseIoResult(r)
   return false
 
 proc close*(http: Http) =
@@ -192,7 +237,7 @@ proc replyRaw*(http: Http, code: int, body: string) {.flow.} =
   else:
     hdr.putHeader("Content-Length", body.len)
     hdr.finishHeaderBlock(true)
-  http.server.logFd(lvlNotice, int(http.fd), "replyRaw: HTTP " & $code & " " & reasonFor(code) & " body=" & snippet(body))
+  http.server.logFd(lvlDebug, int(http.fd), "replyRaw: HTTP " & $code & " " & reasonFor(code) & " body=" & snippet(body))
   sendToSocket(http.fd, hdr.p, hdr.len, intermediateflags)
   if code != 204 and body.len > 0:
     sendToSocket(http.fd, cast[ptr UncheckedArray[char]](unsafeAddr body[0]), body.len, lastflags)
@@ -446,7 +491,7 @@ proc replyFile*(http: Http, path: string, offset = 0, finish = -1,
     else:
       let e = osLastError()
       discard posix.close(fd)
-      raiseOSError(e)
+      raiseIoCode(e)
   discard posix.close(fd)
   http.responseFinalized = true
   stallEndRequest(http.server, http)
@@ -495,9 +540,9 @@ proc readHeader*(http: Http): bool {.flow.} =
   var mStart, mLen, pStart, pLen = 0
   while headerEnd < 0:
     if currentLen >= pool.slotcapacity:
-      http.server.logFd(lvlWarn, int(http.fd), "closing: header exceeds " & $pool.slotcapacity &
+      http.server.logFailure(fkClientProtocol, int(http.fd), "closing: header exceeds " & $pool.slotcapacity &
                         " bytes without terminator — malformed or oversized request")
-      raise newException(SocketError, "Buffer overflow: request too large")
+      raise newException(ClientProtocolError, "Buffer overflow: request too large")
     let r = ringRecv(int(http.fd), unsafeAddr pool.slots[http.slot].p[currentLen],
                       pool.slotcapacity - currentLen)
     http.server.logFd(lvlTRACE, int(http.fd), "header recv r=" & $r & " total=" & $(currentLen + max(r, 0)))
@@ -519,7 +564,7 @@ proc readHeader*(http: Http): bool {.flow.} =
     elif r == 0:
       return false                        # peer closed before a full header
     else:
-      raiseOSError(OSErrorCode(-r))
+      raiseIoResult(r)
   pool.slots[http.slot].len = currentLen    # header + any body bytes already read
   http.server.logFd(lvlTRACE, int(http.fd), "header complete, " & $currentLen & " bytes, headerEnd=" & $headerEnd)
   http.headerEnd = headerEnd
@@ -567,10 +612,10 @@ proc getBody*(http: Http): tuple[body: Span, ok: bool] {.flow.} =
       http.bodyReceived += r
       stallTouch(http.server, http)
     elif r == 0:
-      raise newException(SocketError, "peer closed mid-body: " & $http.bodyReceived &
+      raise newException(PeerGoneError, "peer closed mid-body: " & $http.bodyReceived &
                          "/" & $http.contentlen & " bytes")
     else:
-      raiseOSError(OSErrorCode(-r))
+      raiseIoResult(r)
   stallMarkPassive(http.server, http)   # body complete: request fully received
   (Span(p: cast[ptr UncheckedArray[char]](cast[uint](addr b[http.headerEnd])),
         len: http.contentlen), true)
@@ -588,7 +633,7 @@ template foreachBodyPart*(http: Http, part: untyped, body: untyped) =
     let part = readBodySpan(http)
     if part.len == 0:
       if not isBodyComplete(http):
-        raise newException(SocketError, "incomplete body: " & $http.bodyReceived &
+        raise newException(PeerGoneError, "incomplete body: " & $http.bodyReceived &
                            "/" & $http.contentlen & " bytes")
       break
     body
@@ -634,7 +679,7 @@ proc readBodySpan*(http: Http): Span {.flow.} =
     elif r == 0:
       return Span(p: nil, len: 0)           # peer closed
     else:
-      raiseOSError(OSErrorCode(-r))
+      raiseIoResult(r)
   stallMarkPassive(http.server, http)     # body complete
   return Span(p: nil, len: 0)
 
@@ -656,6 +701,8 @@ proc uploadFile*(http: Http, dir, name: string, maxSize = -1): int {.flow.} =
   try:
     foreachBodyPart(http, part):
       if maxSize >= 0 and result + part.len > maxSize:
+        http.server.logFailure(fkResourceReject, int(http.fd),
+          "upload exceeds maxSize " & $maxSize & " -> 413 + close")
         replyRaw(http, 413, "upload exceeds maxSize " & $maxSize & "\n")
         raise newException(SocketError, "upload exceeds maxSize " & $maxSize)
       var off = 0
@@ -681,7 +728,7 @@ proc readBodyAppend*(http: Http): Span {.flow.} =
     return Span(p: nil, len: 0)
   let room = pool.slotcapacity - http.headerEnd   # slot space behind the header
   if http.contentlen > room:
-    raise newException(SocketError, "content-length " & $http.contentlen &
+    raise newException(ClientProtocolError, "content-length " & $http.contentlen &
       " exceeds slot room behind header (" & $room & ") — too large for one slot")
   let b = pool.slots[http.slot].p
   if http.bodyReceived == 0:
@@ -704,7 +751,7 @@ proc readBodyAppend*(http: Http): Span {.flow.} =
     elif r == 0:
       return Span(p: nil, len: 0)           # peer closed mid-body
     else:
-      raiseOSError(OSErrorCode(-r))
+      raiseIoResult(r)
   stallMarkPassive(http.server, http)     # body complete
   return Span(p: nil, len: 0)
 

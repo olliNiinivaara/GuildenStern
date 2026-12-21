@@ -1,5 +1,4 @@
 import std/[os, posix, nativesockets, atomics, typedthreads]
-from std/strutils import contains
 import viscera/stagelane, viscera/stagelane/[net, uring, exec]
 import viscera/stern, viscera/memorypool, viscera/socketer
 export stagelane, stern, socketer
@@ -13,6 +12,9 @@ const listenBacklog* = 4096        ## listen(2) backlog for worker sockets
 const rejectWindowMs* = 3_600_000  ## rolling 1 h window for the 429-escalation counter
 const errBurstWindowMs* = 10_000   ## 10 s window for the handler-error burst guard
 const errBurstMax* = 50            ## handler exceptions per window before 429+close
+
+const dispatchFullBackoffMs* = 1    ## pause when all worker dispatch queues are full or accept errors; lets workers drain without busy-spin
+const acceptErrorLogIntervalMs* = 1000  ## rate-limit accept-error logging to one line per second
 
 proc drainUnread(s: TcpStream, maxDrain: int) =
   ## Bounded, non-parking drain of unread request bytes (error paths only) —
@@ -70,7 +72,7 @@ proc acquireSlotWait*(w: Worker, http: Http) {.flow.} =
     let remaining = deadline - nowMs()
     if remaining <= 0:
       let code = srv.config.memoryWaitReplyCode
-      srv.logFd(lvlWarn, int(http.fd), "memory wait timed out after " & $srv.config.memoryWaitTimeoutMs &
+      srv.logFailure(fkResourceReject, int(http.fd), "memory wait timed out after " & $srv.config.memoryWaitTimeoutMs &
                 "ms — replying " & $code & " and closing")
       socketer.replyRaw(http, code, "too many requests: out of memory slots\n")
       # escalation: > max429perhour rejections within a rolling 1h window -> one lvlError
@@ -93,6 +95,16 @@ proc acquireSlotWait*(w: Worker, http: Http) {.flow.} =
       cancel(flag.timer)
     srv.logFd(lvlTRACE, int(http.fd), "woke from slotSem wait")
 
+proc tryReplyRaw(http: Http, code: int, body: string) {.flow.} =
+  ## Best-effort error reply: a dead peer here must not count as a handler error
+  ## or produce a second error log.
+  try:
+    socketer.replyRaw(http, code, body)
+  except Exception as e:
+    let kind = classifyFailure(e, fromHandler = false)
+    http.server.logFailure(if kind == fkPeerGone: fkPeerGone else: fkServerIo,
+                           int(http.fd), "error reply failed: " & e.msg)
+
 proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
   ## One client connection, owned by worker `w` for its whole life.
   let srv = w.srv
@@ -106,6 +118,7 @@ proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
     srv.logFd(lvlWarn, int(s.fd), "stall registry full — refusing connection")
     s.close()   # registry full (maxsockets) — refuse the connection
     return
+  var inHandler = false
   try:
     while true:
       try:
@@ -126,7 +139,9 @@ proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
           break
         if isShuttingDown(): break
         srv.logFd(lvlTRACE, int(s.fd), "calling request handler")
+        inHandler = true
         srv.handler.call(addr http)
+        inHandler = false
         if http.closeRequested:
           srv.logFd(lvlDebug, int(s.fd), "closing: close() requested by handler")
           break
@@ -161,20 +176,44 @@ proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
         # must not stall the worker on a huge body or poison keep-alive
         if not isBodyComplete(addr http):
           drainUnread(s, maxDrainBytes)
-        # burst guard: too many handler exceptions in a short window ->
-        # 429 + close, so a retry-looping client can't exhaust the server
-        let now = nowMs()
-        if now - srv.errBurstWindowStart >= errBurstWindowMs:
-          srv.errBurstWindowStart = now
-          srv.errBurstCount = 0
-        inc srv.errBurstCount
-        if srv.errBurstCount > errBurstMax:
-          srv.logFd(lvlWarn, int(s.fd), "handler error burst — 429 + close: " & e.msg)
-          socketer.replyRaw(addr http, 429, "too many errors\n")
+        let fromHandler = inHandler
+        inHandler = false
+        let kind = classifyFailure(e, fromHandler)
+        case kind
+        of fkPeerGone:
+          srv.logFailure(fkPeerGone, int(s.fd), "connection closed by peer: " & e.msg)
           break
-        if e is CancelledError or e.msg.contains("cancelled"): srv.logFd(lvlDebug, int(s.fd), "exception: " & e.msg)
-        else: srv.logFd(lvlError, int(s.fd), "exception: " & e.msg)
-        break
+        of fkCancelled:
+          srv.logFailure(fkCancelled, int(s.fd), "cancelled: " & e.msg)
+          break
+        of fkClientProtocol:
+          srv.logFailure(fkClientProtocol, int(s.fd), "client protocol error: " & e.msg)
+          break
+        of fkServerIo:
+          srv.logFailure(fkServerIo, int(s.fd), "server I/O error: " & e.msg)
+          break
+        of fkHandlerBug:
+          break
+        of fkHandlerError:
+          # burst guard: too many handler exceptions in a short window ->
+          # 429 + close, so a retry-looping client can't exhaust the server
+          let now = nowMs()
+          if now - srv.errBurstWindowStart >= errBurstWindowMs:
+            srv.errBurstWindowStart = now
+            srv.errBurstCount = 0
+          inc srv.errBurstCount
+          if srv.errBurstCount > errBurstMax:
+            if srv.errBurstCount == errBurstMax + 1:
+              srv.logFailure(fkErrorBurst, int(s.fd), "handler error burst — 429 + close: " & e.msg)
+            else:
+              srv.logFd(lvlDebug, int(s.fd), "handler error burst continues: " & e.msg)
+            tryReplyRaw(addr http, 429, "too many errors\n")
+            break
+          srv.logFailure(fkHandlerError, int(s.fd), "handler error: " & e.msg)
+          break
+        else:
+          srv.logFailure(fkServerIo, int(s.fd), "unexpected failure: " & e.msg)
+          break
       finally:
         if http.slot >= 0:
           releaseSlot(srv.memorypool, http.slot)
@@ -186,43 +225,68 @@ proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
     socketer.closeLinger(s)   # avoid RST eating an in-flight response
 
 
-proc acceptFlow*(w: Worker) {.flow.} =
-  ## Accept loop on this worker's pre-bound listener (spawnWorkers bound all
-  ## listeners synchronously before starting threads).
-  let server = w.srv
-  server.log(lvlDebug, "worker " & $w.id & " listening on port " & $server.port & " fd=" & $int(w.listener.fd))
-  while true:
-    if isShuttingDown():
-      server.log(lvlTRACE, "accept loop: shutdown seen — exiting (worker " & $w.id & ")")
-      break
-    var client: TcpStream
-    try:
-      # multishot ring accept: park until the listener's accept CQE delivers an fd
-      let cfd = ringAccept(int(w.listener.fd))
-      if cfd < 0: raiseOSError(OSErrorCode(-cfd))
-      client = TcpStream(fd: cfd.SocketHandle)
-      setBlocking(cfd.SocketHandle, true)  # ring ops need BLOCKING sockets
-      server.log(lvlDebug, "accepted fd=" & $cfd & " on listener fd=" & $int(w.listener.fd) & " (worker " & $w.id & ")")
-    except Exception as e:
-      if isShuttingDown():
-        server.log(lvlTRACE, "accept loop: woke by shutdown — exiting (worker " & $w.id & ")")
-        break
-      server.log(lvlWarn, "accept error on port " & $server.port & ": " & e.msg)
+proc acceptThreadMain(server: BaseServer) {.thread, nimcall.} =
+  ## Single gatekeeper for this server: blocking accept on the one listener,
+  ## round-robin into worker dispatch queues, spill to another queue when full.
+  let lfd = server.listener.fd
+  var cursor = 0
+  var lastErrLogMs = 0'i64
+  while not isShuttingDown():
+    let cfd = posix.accept(lfd, nil, nil)
+    if cfd == osInvalidSocket:
+      if isShuttingDown(): break
+      let now = nowMs()
+      if now - lastErrLogMs >= acceptErrorLogIntervalMs:
+        lastErrLogMs = now
+        server.log(lvlWarn, "accept error on port " & $server.port & ": " & $osLastError())
+      sleep(dispatchFullBackoffMs)
       continue
     if isShuttingDown():
-      server.log(lvlTRACE, "accept loop: shutdown after accept — closing client fd=" & $int(client.fd) & " and exiting")
-      client.close()
+      discard posix.close(cfd)
       break
-    var one = 1.cint
-    discard setsockopt(client.fd, cint(posix.IPPROTO_TCP), posix.TCP_NODELAY,
-                       addr one, SockLen(sizeof(one)))
-    # pacing: cap the kernel send buffer so backlog stays in the app queue,
-    # not in the socket (0 = kernel default; resolved by initConfig)
-    applySndBufKb(client.fd, server.config.sndBufKb)
-    # scope.go (not bare go): the session becomes a child of w.scope, so
-    # shutdownWatcherLoop's scope.cancel() on shutdown reaches parked sessions.
-    # sessionProc is the per-server dispatch (stream: sessionFlow; ws: wsSessionFlow)
-    discard w.scope.go server.sessionProc.call(w, client)
+    let n = server.workers.len
+    var placed = false
+    while not placed:
+      if isShuttingDown():
+        discard posix.close(cfd)
+        return
+      for _ in 0 ..< n:
+        let w = server.workers[cursor mod n]
+        inc cursor
+        var fd = int(cfd)
+        case w.dispatchCh.tryPush(fd)
+        of coOk: placed = true; break
+        of coClosed:
+          discard posix.close(cfd)
+          return
+        of coWouldBlock: discard
+      if not placed:
+        sleep(dispatchFullBackoffMs)
+
+proc dispatchLoop(w: Worker) {.flow.} =
+  ## Worker-side receiver for accepted fds; starts a session flow for each.
+  let server = w.srv
+  try:
+    while true:
+      var fd: int
+      try:
+        fd = w.dispatchCh.recv()       # flow-parked, no polling
+      except SharedChanClosed:
+        break
+      if isShuttingDown():
+        discard posix.close(SocketHandle(fd))
+        break
+      var client = TcpStream(fd: SocketHandle(fd))
+      setBlocking(client.fd, true)
+      var one = 1.cint
+      discard setsockopt(client.fd, cint(posix.IPPROTO_TCP), posix.TCP_NODELAY,
+                         addr one, SockLen(sizeof(one)))
+      applySndBufKb(client.fd, server.config.sndBufKb)
+      discard w.scope.go server.sessionProc.call(w, client)
+  finally:
+    var fd: int
+    while w.dispatchCh.tryPop(fd) == coOk:
+      discard posix.close(SocketHandle(fd))
 
 
 proc workerThread*(w: Worker) {.thread, nimcall.} =
@@ -236,9 +300,8 @@ proc workerThread*(w: Worker) {.thread, nimcall.} =
       discard w.scope.go shutdownWatcherLoop(w)
       discard w.scope.go stallReaperLoop(w)
       if not isNil(server.extraLoop): discard w.scope.go server.extraLoop.call(w)
-      # accept loop is a SCOPE CHILD: scope.cancel() reaches a parked accept
-      # (shutdown() on the listen fd does not reliably complete multishot accept).
-      discard w.scope.go acceptFlow(w)
+      # dispatch loop is a SCOPE CHILD: scope.cancel() reaches a parked recv
+      discard w.scope.go dispatchLoop(w)
       # pump the scheduler until all children (accept, reaper, sessions) have
       # run their finally blocks (slot release, closeLinger, session end)
       run joinQuiet(w.scope)
@@ -273,65 +336,45 @@ proc initStreamServer*(result: BaseServer, port: int,
   # --
 
 proc spawnWorkers*(server: BaseServer, defaultNamePrefix = "server-") =
-  ## Bind threadCount listeners synchronously on the caller thread (fail-loud:
-  ## busy port raises before any worker starts), then spawn one worker per
-  ## listener. SO_REUSEPORT is internal, only for >1 worker on one server.
-  ## port == 0: worker 0 binds port 0, its getsockname port becomes server.port,
-  ## and remaining workers bind that same port. Fixed port with >1 worker runs a
-  ## plain non-SO_REUSEPORT probe first so an existing listener raises instead of
-  ## a second server silently joining the reuseport group (simultaneous-start
-  ## race still possible). Worker 0 aliases the server-level fields.
+  ## Bind ONE listener synchronously on the caller thread (fail-loud: busy port
+  ## raises before any worker starts), then spawn threadCount workers plus one
+  ## acceptor thread that round-robins accepted fds into per-worker queues.
+  ## port == 0: the listener's getsockname port becomes server.port. Worker 0
+  ## aliases the server-level fields.
   let n = server.config.threadCount
-  let useReusePort = n > 1
-  if useReusePort and server.port != 0:
-    var probe: TcpListener
-    try:
-      probe = listenTcpReuse(server.port, host = server.config.host,
-                             backlog = listenBacklog, reusePort = false)
-    except CatchableError as e:
-      var idx = -1
-      for i, s in servers:
-        if s == server: idx = i; break
-      if idx >= 0: servers.delete(idx)
-      raise newException(OSError,
-        "port " & $server.port & " on host " & server.config.host &
-        " is occupied or cannot be bound (sharing a port between servers via " &
-        "SO_REUSEPORT is not supported): " & e.msg)
-    probe.close()
-  var newWorkers: seq[Worker] = @[]
+  var listener: TcpListener
   try:
-    for i in 0 ..< n:
-      var w = createShared(WorkerCtx)
-      w.srv = server
-      w.id = i
-      w.listener = listenTcpReuse(server.port, host = server.config.host,
-                                  backlog = listenBacklog, reusePort = useReusePort)
-      if w.id == 0:
-        server.port = localPort(w.listener)
-        if server.name.len == 0:
-          server.name = defaultNamePrefix & $server.port
-      newWorkers.add w
+    listener = listenTcpSingle(server.port, host = server.config.host,
+                               backlog = listenBacklog)
   except CatchableError:
-    for w in newWorkers:
-      if w.listener != nil: w.listener.close()
     var idx = -1
     for i, s in servers:
       if s == server: idx = i; break
     if idx >= 0: servers.delete(idx)
     raise
-  for w in newWorkers:
+  server.listener = listener
+  server.port = localPort(listener)
+  if server.name.len == 0:
+    server.name = defaultNamePrefix & $server.port
+  var newWorkers: seq[Worker] = @[]
+  for i in 0 ..< n:
+    var w = createShared(WorkerCtx)
+    w.srv = server
+    w.id = i
+    w.dispatchCh = newSharedChan[int](server.config.maxSockets)
     if w.id == 0:
       w.scope = server.scope            # reuse server-level objects for worker 0
       w.stallreg = server.stallreg
-      server.listener = w.listener
     else:
       w.scope = newScope()
       w.stallreg = newStallRegistry(server.config.maxSockets)
     server.workers.add w
+    newWorkers.add w
   for w in newWorkers:
     workersAlive.atomicInc
     if w.id == 0: createThread(server.thread, workerThread, w)   # server.thread IS workers[0].thread
     else: createThread(w.thread, workerThread, w)
+  createThread(server.acceptorThread, acceptThreadMain, server)
 
 proc startServerFlows*(server: BaseServer, handler: FlowFn[proc (http: Http)]) =
   ## Store the FlowFn handler/session dispatch and spawn workers. Must be called

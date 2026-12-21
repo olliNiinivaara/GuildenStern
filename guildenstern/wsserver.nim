@@ -86,6 +86,7 @@ type
     wcNoPong         ## keepalive: no inbound traffic within 2 ping intervals
     wcRejected       ## upgrade rejected — plain HTTP reply, never a websocket
     wcRefused        ## refused before upgrade: pool/registry exhausted (503)
+    wcHandlerError   ## handler raised an exception (logged once via logClose)
 
   WsClientReq* = object
     host*: string
@@ -138,12 +139,14 @@ proc unregisterConn(srv: WsServer, ws: WsConn) =
     ws.connIdx = -1
 
 proc logClose(srv: WsServer, ws: WsConn) =
-  ## Single close-log point: one line per closed conn at a cause-appropriate
-  ## level (normal closes lvlDebug, abnormal at least lvlNotice).
+  ## Single authoritative close event: one line per closed connection at a
+  ## cause-appropriate level (normal lifecycle visible at default lvlInfo).
   let lvl = case ws.closeCause
-    of wcPeerClosed, wcServerClosed, wcRejected: lvlDebug
-    of wcRefused, wcSlowClient, wcNoPong, wcReceiveError, wcSendError: lvlNotice
+    of wcPeerClosed, wcServerClosed: lvlInfo
+    of wcRejected, wcSlowClient, wcNoPong, wcReceiveError, wcSendError: lvlNotice
+    of wcRefused: lvlDebug   # acquireSlotWait already logged the policy rejection
     of wcProtocolError: lvlWarn
+    of wcHandlerError: lvlError
   srv.logFd(lvl, int(ws.fd), "ws closed: cause=" & $ws.closeCause &
             (if ws.closeDetail.len > 0: " detail=" & ws.closeDetail else: ""))
 
@@ -182,11 +185,11 @@ proc isUpgradeRequest*(ws: WsConn): bool =
 
 proc rejectUpgrade*(ws: WsConn, code: int, msg: string) {.flow.} =
   ## Plain HTTP error reply + close; the connection never becomes a websocket.
+  ## The single report is logClose's wcRejected line in wsSessionFlow.finally.
   socketer.replyRaw(cast[Http](ws), code, msg & "\n")
   ws.open = false
   ws.closeCause = wcRejected
   ws.closeDetail = "HTTP " & $code & " " & msg
-  cast[WsServer](ws.server).logFd(lvlNotice, int(ws.fd), "upgrade rejected: HTTP " & $code & " " & msg)
 
 proc acceptUpgrade*(ws: WsConn) {.flow.} =
   ## Validate the upgrade headers and send 101. Raises on bad requests —
@@ -394,23 +397,24 @@ proc wsWriterFlow(w: Worker, ws: WsConn) {.flow.} =
         unmaskBuf(sp.p, sp.len, ki)
       var sentHdr = 0
       var ok = true
+      var failDetail = ""
       while sentHdr < hdr.len:
         let r = ringSend(fd, unsafeAddr hdr[sentHdr], hdr.len - sentHdr, 5000)
         if r >= 0: sentHdr += r
         elif r == -EINTR: continue
-        else: ok = false; break
+        else: ok = false; failDetail = ioErrorDetail(r); break
       if ok:
         while m.sent < sp.len:
           let r = ringSend(fd, addr sp.p[m.sent], sp.len - m.sent, 5000)
           if r > 0: m.sent += r
           elif r == -EINTR: continue
-          else: ok = false; break
+          else: ok = false; failDetail = ioErrorDetail(r); break
       releaseSlotRef(srv.memorypool, m.slot)   # refcount-- (shared slots: last writer frees)
       if not ok:
-        srv.logFd(lvlNotice, fd, "writer: send failed — closing conn")
+        srv.logFd(lvlDebug, fd, "writer: send failed — closing conn: " & failDetail)
         ws.open = false
         ws.closeCause = wcSendError
-        ws.closeDetail = "send failed"
+        ws.closeDetail = "send failed: " & failDetail
         withLock ws.outqLock: ws.outqClosed = true
         break
   except CancelledError:
@@ -552,10 +556,11 @@ proc wsRecv*(ws: WsConn): WsMessage {.flow.} =
       return WsMessage(kind: wmClose, data: "eof")
     if r < 0:
       if r == -EINTR: continue
+      let detail = ioErrorDetail(r)
       ws.open = false
       ws.closeCause = wcReceiveError
-      ws.closeDetail = "recv error " & $r
-      return WsMessage(kind: wmClose, data: "recv error " & $r)
+      ws.closeDetail = "recv error: " & detail
+      return WsMessage(kind: wmClose, data: "recv error: " & detail)
     var chunk = newString(r)
     copyMem(addr chunk[0], addr buf[0], r)
     ws.inAcc.add chunk
@@ -708,8 +713,8 @@ proc slowClientScan(w: Worker) =
       if c == nil: continue
       let fs = c.fullSince
       if fs > 0 and now - fs > grace:
-        srv.logFd(lvlNotice, int(c.fd), "closing: outbound queue full for " &
-                  $(now - fs) & "ms > grace " & $grace & "ms — slow client dropped")
+        srv.logFd(lvlDebug, int(c.fd), "slow client: outbound queue full for " &
+                  $(now - fs) & "ms > grace " & $grace & "ms")
         c.fullSince = 0
         c.closeCause = wcSlowClient
         c.closeDetail = "outbound queue full " & $(now - fs) & "ms"
@@ -740,8 +745,8 @@ proc connHealthScan(w: Worker) =
       if c.pingOutstanding:
         if now - c.lastPing >= 2 * pingMs:
           let age = now - c.lastPing
-          srv.logFd(lvlNotice, int(c.fd), "closing: ping unanswered for " & $age &
-                    "ms (2 x ping interval " & $pingMs & "ms) — dead peer")
+          srv.logFd(lvlDebug, int(c.fd), "keepalive: ping unanswered for " & $age &
+                    "ms (2 x ping interval " & $pingMs & "ms)")
           c.open = false
           c.closeCause = wcNoPong
           c.closeDetail = "ping unanswered " & $age & "ms"
@@ -777,8 +782,12 @@ proc wsSessionFlow*(w: Worker, s: TcpStream) {.flow.} =
     srv.logFd(lvlWarn, int(s.fd), "stall registry full — refusing connection")
     s.close()
     return
+  var inHandler = false
   try:
-    if isShuttingDown(): return
+    if isShuttingDown():
+      conn.closeCause = wcServerClosed
+      conn.closeDetail = "shutdown"
+      return
     conn.slot = -1
     conn.bodyReceived = 0
     conn.responseStarted = false
@@ -790,23 +799,51 @@ proc wsSessionFlow*(w: Worker, s: TcpStream) {.flow.} =
       conn.closeCause = wcRefused
       conn.closeDetail = "503 out of memory slots"
       return   # acquireSlotWait timed out and sent 503 — close
-    if isShuttingDown(): return
+    if isShuttingDown():
+      conn.closeCause = wcServerClosed
+      conn.closeDetail = "shutdown"
+      return
     if not socketer.readHeader(http):
-      srv.logFd(lvlDebug, int(s.fd), "peer closed before a full header — closing")
+      conn.closeCause = wcPeerClosed
+      conn.closeDetail = "peer closed before full header"
       return
     discard registerConn(cast[WsServer](w.srv), addr conn)
     srv.logFd(lvlDebug, int(s.fd), "calling ws handler")
     # the single writer runs as a scope child next to the handler
     discard w.scope.go wsWriterFlow(w, addr conn)
+    inHandler = true
     srv.wsHandler.call(addr conn)   # handler does accept/rejectUpgrade, then the ws loop
+    inHandler = false
     srv.logFd(lvlDebug, int(s.fd), "ws handler returned — closing")
   except CancelledError:
-    discard   # shutdown scope cancel — normal
+    conn.closeCause = wcServerClosed
+    conn.closeDetail = "shutdown"
   except HandlerBug:
-    discard   # reply()/replyFile() before the body was fully read — already
-              # logged at lvlWarn at the raise site; no second log line
+    conn.closeCause = wcHandlerError
+    conn.closeDetail = "handler bug"
   except Exception as e:
-    srv.logFd(lvlError, int(s.fd), "exception: " & e.msg)
+    let fromHandler = inHandler
+    inHandler = false
+    let kind = classifyFailure(e, fromHandler)
+    case kind
+    of fkPeerGone:
+      conn.closeCause = wcReceiveError
+      conn.closeDetail = "peer gone: " & e.msg
+    of fkClientProtocol:
+      conn.closeCause = wcProtocolError
+      conn.closeDetail = e.msg
+    of fkCancelled:
+      conn.closeCause = wcServerClosed
+      conn.closeDetail = "shutdown"
+    of fkHandlerError:
+      conn.closeCause = wcHandlerError
+      conn.closeDetail = e.msg
+    of fkHandlerBug:
+      conn.closeCause = wcHandlerError
+      conn.closeDetail = "handler bug"
+    else:
+      conn.closeCause = wcReceiveError
+      conn.closeDetail = "server I/O: " & e.msg
   finally:
     let wsSrv = cast[WsServer](w.srv)
     unregisterConn(wsSrv, addr conn)
@@ -870,7 +907,7 @@ proc initWsServer*(result: WsServer, port: int,
 proc startWsServerFlows*(server: WsServer, handler: FlowFn[proc (ws: WsConn)]) =
   ## Wire WS-specific hooks onto the shared streamserver machinery.
   server.wsHandler = handler
-  server.sessionProc = flowFn(wsSessionFlow)      # acceptFlow spawns this per conn
+  server.sessionProc = flowFn(wsSessionFlow)      # dispatchLoop spawns this per conn
   server.tickExtra = wsTickExtra                  # slow-client + keepalive scans per tick
   server.extraLoop = flowFn(clientDispatcherLoop) # client-mode dial-out dispatcher
   spawnWorkers(cast[BaseServer](server), "wsserver-")

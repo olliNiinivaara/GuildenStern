@@ -21,17 +21,12 @@ import memorypool
 
 export logging.Level
 
-proc listenTcpReuse*(port: int, host = "0.0.0.0", backlog = 128,
-                     reusePort = false): TcpListener =
-  ## Like stagelane/net.listenTcp with optional SO_REUSEPORT (internal: worker
-  ## threads of one server share the port; not a public config knob).
+proc listenTcpSingle*(port: int, host = "0.0.0.0", backlog = 128): TcpListener =
+  ## One blocking listener per server, owned by the acceptor thread. No
+  ## SO_REUSEPORT: multi-worker servers share this single listening socket.
   let fd = posix.socket(posix.AF_INET, posix.SOCK_STREAM, posix.IPPROTO_TCP)
   if fd == osInvalidSocket: raiseOSError(osLastError())
   fd.setSockOptInt(SOL_SOCKET, SO_REUSEADDR, 1)
-  when not defined(windows):
-    if reusePort:
-      const SO_REUSEPORT = 15
-      fd.setSockOptInt(SOL_SOCKET, SO_REUSEPORT, 1)
   var sa: Sockaddr_in
   sa.sin_family = TSa_Family(posix.AF_INET)
   sa.sin_port = posix.htons(port.uint16)
@@ -76,6 +71,16 @@ type
 
   ## Diagnostic log sink; nil uses the default colored stdout sink.
   LogCallback* = proc(loglevel: Level, source: string, message: string) {.gcsafe, nimcall, raises: [].}
+
+  FailureKind* = enum
+    fkPeerGone          ## peer reset/EOF/pipe closed: lvlDebug, not a handler failure
+    fkClientProtocol    ## malformed/oversized client input: lvlDebug
+    fkHandlerBug        ## reply()/replyFile() API misuse: already logged at raise site
+    fkHandlerError      ## application handler exception: lvlError, feeds burst guard
+    fkServerIo          ## non-peer internal I/O failure: lvlError
+    fkCancelled         ## shutdown cancellation: lvlDebug
+    fkResourceReject    ## planned 429/413/503 rejection: one policy log line
+    fkErrorBurst        ## handler-error burst transition: one line per window
 
   StallEntry* = object
     fd*: int32
@@ -143,6 +148,7 @@ type
     errBurstWindowStart*: int64  ## ms timestamp of the current burst window
     listener*: TcpListener
     thread*: Thread[Worker]   ## alias = workers[0].thread
+    acceptorThread*: Thread[BaseServer]  ## single listener acceptor thread
     memorypool*: ptr MemoryPool
     requestReceiver*: RequestReceiver
     slotSem*: Semaphore         ## shared gate for free memory slots (permits == free slots)
@@ -165,12 +171,12 @@ type
   BaseServer* = ptr BaseServerObj
 
   WorkerCtx* = object
-    ## Per-worker state: own listener, scope/io_uring loop and stall registry.
-    ## Memory pool and slot semaphore are shared; a connection never leaves
-    ## its worker.
+    ## Per-worker state: dispatch queue, scope/io_uring loop and stall registry.
+    ## Memory pool, slot semaphore and the single listener live on the server;
+    ## a connection never leaves its worker.
     srv*: BaseServer
     id*: int
-    listener*: TcpListener
+    dispatchCh*: SharedChan[int]  ## accepted fds handed to this worker
     scope*: Scope
     stallreg*: ptr StallRegistry
     thread*: Thread[Worker]
@@ -441,6 +447,19 @@ template logFd*(server: BaseServer, level: Level, fd: int, message: string) =
     if not isNil(cb):
       cb(level, server.name & " fd=" & $fd, message)
 
+proc failureLevel*(kind: FailureKind): Level =
+  case kind
+  of fkPeerGone, fkClientProtocol, fkCancelled: lvlDebug
+  of fkHandlerBug, fkErrorBurst, fkResourceReject: lvlWarn
+  of fkHandlerError, fkServerIo: lvlError
+
+proc countsForHandlerBurst*(kind: FailureKind): bool =
+  kind == fkHandlerError
+
+template logFailure*(server: BaseServer, kind: FailureKind, fd: int, message: string) =
+  ## One-place severity policy for classified failures.
+  server.logFd(failureLevel(kind), fd, message)
+
 # ---------------------------------------------------------------------------
 # Stall registry: per-thread fixed array of open sockets with deadlines.
 # Single-writer (the server's own thread); the per-server reaper flow on that
@@ -659,6 +678,7 @@ proc waitForShutdown*() =
         # worker 0's thread handle is s.thread; w.thread is set only for 1..n.
         if w.id == 0: joinThread(s.thread)
         else: joinThread(w.thread)
+      joinThread(s.acceptorThread)
     shutdownNote("goodbye", lvlInfo)
   else:
     shutdownNote($workersAlive.load(moRelaxed) & " stuck thread(s) after " &
@@ -676,13 +696,12 @@ proc requestShutdown*() =
   shuttingdown.store(true, moRelaxed)
   for s in servers:
     s.log(lvlInfo, "shutting down listeners (port " & $s.port & ")")
+    if s.listener != nil and s.listener.fd.int > 0:
+      discard posix.shutdown(s.listener.fd, SHUT_RDWR)  # wake parked acceptor accept()
     for w in s.workers:
-      if w.listener != nil and w.listener.fd.int > 0:
-        discard posix.shutdown(w.listener.fd, SHUT_RDWR)  # wake parked accept()
       var tok = 1          # wake the worker's shutdown watcher
       discard s.shutdownCh.tryPush(tok)
-    if s.listener != nil and s.listener.fd.int > 0:
-      discard posix.shutdown(s.listener.fd, SHUT_RDWR)  # wake parked accept()
+      if w.dispatchCh != nil: close(w.dispatchCh)  # wake parked dispatchLoop
     if s.doShutdown != nil: s.doShutdown()
 
 proc shutdown() =
