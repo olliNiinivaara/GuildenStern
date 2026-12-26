@@ -1,4 +1,4 @@
-version       = "10.0.0"
+version       = "10.1.0"
 author        = "Olli"
 description   = "Modular multithreading HTTP/1.1 + WebSocket server framework"
 license       = "MIT"

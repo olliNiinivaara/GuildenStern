@@ -1,4 +1,4 @@
-import std/[os, posix, nativesockets, strutils, atomics, typedthreads, locks]
+import std/[os, posix, nativesockets, strutils, atomics, locks]
 import viscera/stagelane, viscera/stagelane/[net, uring, exec]
 import viscera/stern, viscera/memorypool, viscera/socketer, viscera/wsproto
 import streamserver
@@ -117,8 +117,6 @@ type
   WsServer* = ptr WsServerObj
 
 # ---------------------------------------------------------------------------
-# conn registry: fixed array + free-list + lock
-# ---------------------------------------------------------------------------
 
 proc registerConn(srv: WsServer, ws: WsConn): bool =
   withLock srv.conns.lock:
@@ -140,9 +138,9 @@ proc unregisterConn(srv: WsServer, ws: WsConn) =
 
 proc logClose(srv: WsServer, ws: WsConn) =
   ## Single authoritative close event: one line per closed connection at a
-  ## cause-appropriate level (normal lifecycle visible at default lvlInfo).
+  ## cause-appropriate level (normal lifecycle is debug; only anomalies warn).
   let lvl = case ws.closeCause
-    of wcPeerClosed, wcServerClosed: lvlInfo
+    of wcPeerClosed, wcServerClosed: lvlDebug
     of wcRejected, wcSlowClient, wcNoPong, wcReceiveError, wcSendError: lvlNotice
     of wcRefused: lvlDebug   # acquireSlotWait already logged the policy rejection
     of wcProtocolError: lvlWarn
@@ -150,8 +148,6 @@ proc logClose(srv: WsServer, ws: WsConn) =
   srv.logFd(lvl, int(ws.fd), "ws closed: cause=" & $ws.closeCause &
             (if ws.closeDetail.len > 0: " detail=" & ws.closeDetail else: ""))
 
-# ---------------------------------------------------------------------------
-# raw socket write (101 handshake has no status line via socketer's reply path)
 # ---------------------------------------------------------------------------
 
 proc sendAll*(fd: SocketHandle, data: ptr UncheckedArray[char], len: int) {.flow.} =
@@ -166,8 +162,6 @@ proc sendAll*(fd: SocketHandle, s: string) {.flow.} =
   if s.len > 0:
     sendAll(fd, cast[ptr UncheckedArray[char]](unsafeAddr s[0]), s.len)
 
-# ---------------------------------------------------------------------------
-# upgrade decision (called by the handler while the conn is still HTTP)
 # ---------------------------------------------------------------------------
 
 proc isUpgradeRequest*(ws: WsConn): bool =
@@ -214,8 +208,6 @@ proc acceptUpgrade*(ws: WsConn) {.flow.} =
   ws.open = true
   srv.logFd(lvlInfo, int(ws.fd), "websocket upgrade accepted (101)")
 
-# ---------------------------------------------------------------------------
-# outbound queue: fixed rings per lane + one writer flow per conn
 # ---------------------------------------------------------------------------
 
 proc initOutq(ws: WsConn, queueLen: int) =
@@ -447,8 +439,6 @@ proc wsClose*(ws: WsConn, code = 1000): bool {.discardable.} =
   ws.closeDetail = "server wsClose " & $code
 
 # ---------------------------------------------------------------------------
-# streaming send: begin/chunk/end, one active stream per conn (FIN rule)
-# ---------------------------------------------------------------------------
 
 proc enqueueMsgAwait*(ws: WsConn, lane: WsLane, op: WsOpcode, payload: string,
                      coalesce = false, fin = true) {.flow.} =
@@ -574,8 +564,6 @@ proc wsRecv*(ws: WsConn): WsMessage {.flow.} =
 
 
 # ---------------------------------------------------------------------------
-# client mode: connectWs — same server object dials out as a WS client
-# ---------------------------------------------------------------------------
 
 type WsHandshakeError* = object of ValueError
 
@@ -695,10 +683,6 @@ template connectWs*(srv: WsServer, host: string, port: int, path: string,
   connectWs(srv, host, port, path, flowFn(handler),
                proc(msg {.inject.}: string) {.gcsafe.} = onErrBody)
 
-# ---------------------------------------------------------------------------
-# ws-specific per-tick scans (run via the shared stallReaperLoop's tickExtra
-# hook — the accept/worker/shutdown/slot machinery itself lives in
-# streamserver.nim and is NOT cloned here)
 # ---------------------------------------------------------------------------
 
 proc slowClientScan(w: Worker) =
@@ -883,9 +867,6 @@ proc initWsConfig*(cfg: var WsServerConfig) =
   if cfg.wsQueueLen <= 0: cfg.wsQueueLen = 64
   if cfg.wsSlowClientGraceSec <= 0: cfg.wsSlowClientGraceSec = 10
   if cfg.wsPingIntervalSec < 0: cfg.wsPingIntervalSec = 32
-  # map WS knobs onto the base ServerConfig part consumed by the shared
-  # accept/reaper machinery.
-  cast[ptr ServerConfig](addr cfg)[].memoryWaitReplyCode = 503
 
 proc initWsServer*(result: WsServer, port: int,
                    config: WsServerConfig = WsServerConfig()) =

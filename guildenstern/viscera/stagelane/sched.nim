@@ -1,5 +1,6 @@
 ## stagelane/sched — tasks, the event loop, timers, parking, cancellation and
 ## structured concurrency on top of the continuation core.
+{.push hint[XDeclaredButNotUsed]:off.}  # vendored: generated flow-exit procs + a few unused decls are expected
 import ./core, ./transform
 import std/[deques, monotimes, os, macros, selectors, tables]
 when defined(linux):

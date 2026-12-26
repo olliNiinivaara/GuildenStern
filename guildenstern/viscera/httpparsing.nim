@@ -4,19 +4,7 @@ import memorypool
 proc memchr*(s: pointer, c: cint, n: csize_t): pointer {.importc, header: "<string.h>".} ## libc memchr — SIMD
 
 const
-  HEADER_TERMINATOR* = "\r\n\r\n"
-  HEADER_TERMINATOR_LEN* = 4
-  ContentLengthPattern* = "content-length: "
-  ContentLengthPatternLen* = ContentLengthPattern.len
-  ContentLengthBadCharShift* = block:
-    var result: array[high(char), int]
-    for c in low(char)..high(char): result[c] = ContentLengthPatternLen
-    for i in 0..<ContentLengthPatternLen - 1:
-      let c = ContentLengthPattern[i]
-      result[c] = ContentLengthPatternLen - 1 - i
-      if c == 'c': result['C'] = ContentLengthPatternLen - 1 - i
-      elif c == 'l': result['L'] = ContentLengthPatternLen - 1 - i
-    result
+  HEADER_TERMINATOR_LEN = 4
 
 template buffer(): untyped =
   pool.slots[idx].p
@@ -51,30 +39,6 @@ proc findHeaderEnd*(pool: ptr MemoryPool, idx: int, currentStart, currentLen: in
     pos = j + 1
   return -1
 
-proc findContentLengthInBuffer*(pool: ptr MemoryPool, idx: int, headerEnd: int): int =
-  ## Boyer-Moore-Horspool search for Content-Length header
-  ## Returns start index or -1 if not found
-  var shift = 0
-  let maxShift = headerEnd - ContentLengthPatternLen
-  while shift <= maxShift:
-    var j = ContentLengthPatternLen - 1
-    while j >= 0:
-      let tChar = buffer[shift + j]
-      let pChar = ContentLengthPattern[j]
-      if pChar == tChar:
-        dec j
-      elif pChar == 'c' and tChar == 'C':
-        dec j
-      elif pChar == 'l' and tChar == 'L':
-        dec j
-      else:
-        break
-    if j < 0:
-      return shift
-    let lastCharInWindow = buffer[shift + ContentLengthPatternLen - 1]
-    shift += ContentLengthBadCharShift[lastCharInWindow]
-  return -1
-
 proc parseRequestLine*(pool: ptr MemoryPool, idx: int, length: int): tuple[mStart, mLen, pStart, pLen: int] =
   ## Parse the request line into SPANS into the request buffer — zero allocation.
   ## Format: METHOD /path HTTP/1.1\r\n ; zero spans if unparseable.
@@ -94,33 +58,73 @@ proc parseRequestLine*(pool: ptr MemoryPool, idx: int, length: int): tuple[mStar
   result.pStart = pathStart
   result.pLen = pathEnd - pathStart
 
-proc parseContentLength*(pool: ptr MemoryPool, idx: int, headerEnd: int): int =
-  ## Parse Content-Length header from buffer up to headerEnd
-  ## Returns the content length, or 0 if not found
-  if headerEnd < ContentLengthPatternLen:
-    return 0
-  
-  let start = findContentLengthInBuffer(pool, idx, headerEnd)
-  if start == -1:
-    return 0
-  
-  # Found Content-Length header, parse the number
-  let valueStart = start + ContentLengthPatternLen
-  var i = valueStart
-  while i < headerEnd and buffer[i] == ' ':
-    inc(i)
-  var numStart = i
-  while i < headerEnd and buffer[i] in {'0'..'9'}:
-    inc(i)
-  
-  if numStart < i:
-    # parse digits in place — no string alloc; cap to avoid overflow (caller rejects oversize)
+# --- strict, line-anchored request header scanning (anti-smuggling) ---
+
+func lowerByte(c: char): char {.inline.} =
+  if c >= 'A' and c <= 'Z': chr(ord(c) + 32) else: c
+
+iterator headerFieldLines(pool: ptr MemoryPool, idx: int, headerEnd: int): tuple[start, flen: int] {.raises: [].} =
+  ## Field lines within [0, headerEnd): skips the request line, the empty
+  ## terminator and obs-fold continuations; spans exclude the CRLF.
+  ## Line-anchored: a field name cannot hide inside another header's value.
+  let b = pool.slots[idx].p
+  var pos = 0
+  while pos < headerEnd and b[pos] != '\n': inc pos   # skip the request line
+  inc pos
+  while pos < headerEnd:
+    var e = pos
+    while e < headerEnd and b[e] != '\n': inc e
+    var flen = e - pos
+    if flen > 0 and b[pos + flen - 1] == '\r': dec flen
+    if flen > 0 and b[pos] != ' ' and b[pos] != '\t':
+      yield (pos, flen)
+    pos = e + 1
+
+proc hasHeaderField*(pool: ptr MemoryPool, idx: int, headerEnd: int, name: string): bool {.raises: [].} =
+  ## Case-insensitive check whether header field `name` is present
+  ## (line-anchored, see [headerFieldLines]).
+  let b = pool.slots[idx].p
+  for (start, flen) in headerFieldLines(pool, idx, headerEnd):
+    if flen <= name.len: continue            # need at least name + ':'
+    if b[start + name.len] != ':': continue
+    var match = true
+    for i in 0 ..< name.len:
+      if lowerByte(b[start + i]) != lowerByte(name[i]): match = false; break
+    if match: return true
+  return false
+
+const ContentLengthFieldName = "content-length"
+
+proc parseContentLengthStrict*(pool: ptr MemoryPool, idx: int, headerEnd: int): int {.raises: [].} =
+  ## Line-anchored Content-Length parsing (see [headerFieldLines]):
+  ##   >= 0 — the declared body length (0 when absent); duplicate lines must
+  ##          carry identical values (RFC 9110); clamped to 1_000_000_000
+  ##   -1   — conflicting duplicates, empty value, non-digit or trailing junk
+  result = 0
+  var found = false
+  let b = pool.slots[idx].p
+  for (start, flen) in headerFieldLines(pool, idx, headerEnd):
+    if flen <= ContentLengthFieldName.len: continue
+    if b[start + ContentLengthFieldName.len] != ':': continue
+    var match = true
+    for i in 0 ..< ContentLengthFieldName.len:
+      if lowerByte(b[start + i]) != ContentLengthFieldName[i]: match = false; break
+    if not match: continue
     var v = 0
-    for j in numStart..<i:
-      v = v * 10 + (ord(buffer[j]) - ord('0'))
-      if v > 1_000_000_000: return 1_000_000_000
-    return v
-  return 0
+    var i = start + ContentLengthFieldName.len + 1
+    let e = start + flen
+    while i < e and (b[i] == ' ' or b[i] == '\t'): inc i   # OWS before the value
+    var sawDigit = false
+    while i < e and b[i] >= '0' and b[i] <= '9':
+      sawDigit = true
+      if v <= 999_999_999: v = v * 10 + (ord(b[i]) - ord('0'))
+      else: v = 1_000_000_000               # clamp; caller rejects oversize
+      inc i
+    while i < e and (b[i] == ' ' or b[i] == '\t'): inc i   # OWS after the value
+    if not sawDigit or i != e: return -1
+    if found and result != v: return -1     # conflicting duplicates
+    result = v
+    found = true
 
 proc methodEq(b: ptr UncheckedArray[char], start, len: int, lit: string): bool {.inline.} =
   len == lit.len and equalMem(b, unsafeAddr lit[0], len)

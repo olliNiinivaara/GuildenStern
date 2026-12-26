@@ -2,15 +2,12 @@ import std/[os, posix, nativesockets, monotimes, strutils]
 import stagelane, stagelane/[net, uring]
 import stern, memorypool, httpparsing
 
-const MAX_SOCKET_TIMEOUT_MS* = 5000
-const INITIAL_BACKOFF_MS* = 1
-const MAX_BACKOFF_MS* = MAX_SOCKET_TIMEOUT_MS
 const maxDrainBytes* = 64 * 1024      ## bounded non-parking drain on close/error paths (anti-RST cap)
 const drainScratchSize* = 4096        ## scratch buffer for the drain recv loop
-const replyRawBufSize* = 512         ## replyRaw builds its one-shot response in a stack buffer
-const fileReplyHeaderBufSize = 2048  ## replyFile header buffer (status + fixed + user headers)
-const sendfileChunkMax* = 1_000_000   ## max bytes per sendfile(2) call
-const autoDrainSlots* = 2             ## auto-drain in reply() covers bodies up to this many slots
+const replyRawBufSize = 512           ## replyRaw builds its one-shot response in a stack buffer
+const fileReplyHeaderBufSize = 2048   ## replyFile header buffer (status + fixed + user headers)
+const sendfileChunkMax = 1_000_000    ## max bytes per sendfile(2) call
+const autoDrainSlots = 2              ## auto-drain in reply() covers bodies up to this many slots
 
 type
   SocketError* = object of IOError
@@ -65,15 +62,14 @@ proc classifyFailure*(e: ref Exception, fromHandler = false): FailureKind =
   if fromHandler: fkHandlerError else: fkServerIo
 
 const
-  MSG_DONTWAIT* = when defined(macosx): 0x80.cint else: 0x40.cint
-  MSG_MORE* = 0x8000.cint
+  MSG_DONTWAIT* = 0x40.cint
+  MSG_MORE = 0x8000.cint
   intermediateflags: cint = MSG_NOSIGNAL + MSG_DONTWAIT + MSG_MORE
   lastflags: cint = MSG_NOSIGNAL + MSG_DONTWAIT
 
 let
   contentlen = "Content-Length: "
-  shortdivider* = "\c\L"
-  longdivider* = "\c\L\c\L"
+  shortdivider = "\c\L"
 
 proc wouldBlock(): bool =
   let e = errno
@@ -104,10 +100,11 @@ proc reasonFor(code: int): string {.gcsafe.} =
   of 426: "Upgrade Required"
   of 429: "Too Many Requests"
   of 500: "Internal Server Error"
+  of 501: "Not Implemented"
+  of 503: "Service Unavailable"
   else: ""
 proc writeStatusLine(slot: var Slot, code: int) {.gcsafe.} =
-  ## "HTTP/1.1 <code> <reason>\r\n" appended at slot.len via the memorypool writers.
-  ## Uses literals instead of the version/shortdivider globals so it is gcsafe.
+  ## "HTTP/1.1 <code> <reason>\r\n" appended at slot.len; literals keep it gcsafe
   slot.putStr("HTTP/1.1 ")
   slot.putInt(code)
   slot.putStr(" ")
@@ -225,13 +222,17 @@ proc close*(http: Http) =
   http.closeRequested = true
   discard posix.shutdown(http.fd, SHUT_RDWR)
 
-proc replyRaw*(http: Http, code: int, body: string) {.flow.} =
-  ## Bare one-shot response that needs NO memory slot (status line + Content-Length
-  ## + Connection: close) — used for 429 when the pool is exhausted and no slot
-  ## can be acquired. Marks the response started+finalized.
+proc replyRaw*(http: Http, code: int, body: string, retryAfter = 0) {.flow.} =
+  ## Slotless one-shot response (status + Content-Length + Connection: close)
+  ## for overload rejections. retryAfter > 0 adds a Retry-After header in
+  ## seconds. Marks the response started+finalized.
   var buf: array[replyRawBufSize, char]
   var hdr: Slot = Slot(p: cast[ptr UncheckedArray[char]](addr buf[0]), len: 0)
   hdr.writeStatusLine(code)
+  if retryAfter > 0:
+    hdr.putStr("Retry-After: ")
+    hdr.putInt(retryAfter)
+    hdr.putStr(shortdivider)
   if code == 204:
     hdr.finishHeaderBlock(true)
   else:
@@ -245,11 +246,9 @@ proc replyRaw*(http: Http, code: int, body: string) {.flow.} =
   http.responseFinalized = true
 
 proc reply*(http: Http, data: string = "", final: bool = false) {.flow.} =
-  ## Append data to the response. A first call with final=true is a one-shot
-  ## Content-Length response (body sent directly, no chunk framing); otherwise
-  ## reply streams chunked, flushing when the slot fills or when finalized
-  ## (final=true, finishReply, or handler return). Only allowed after the request
-  ## body was read. responsecode 204 sends a bodyless header-only response.
+  ## First call with final=true: one-shot Content-Length response; otherwise
+  ## chunked streaming, flushed when the slot fills or the response is finalized.
+  ## 204 sends a header-only response. Only after the request body was read.
   if http.responseFinalized:
     http.server.logFd(lvlDebug, int(http.fd), "reply() after response finalized — ignored")
     return
@@ -364,7 +363,7 @@ proc setResponseHeaders*(http: Http, headers: openArray[tuple[name, value: strin
 proc sendFileSyscall(outFd, inFd: cint, off: ptr Off, count: csize_t): int {.
     importc: "sendfile", header: "<sys/sendfile.h>".}
 
-proc contentTypeFor*(path: string): string =
+proc contentTypeFor(path: string): string =
   ## Extension-based Content-Type map (no content sniffing). .txt is exactly
   ## "text/plain" (benchmark/plaintext contract); unknown -> octet-stream.
   let (_, name, ext) = splitFile(path)
@@ -478,6 +477,7 @@ proc replyFile*(http: Http, path: string, offset = 0, finish = -1,
   stallMarkActive(http.server, http)   # send in-flight
   sendToSocket(http.fd, hdr.p, hdr.len, intermediateflags)
   http.responseStarted = true
+  {.warning[UnreachableCode]:off.}  # waitWritable suspends; the loop resumes after it
   var off = Off(offset)
   while off <= last:
     let sent = sendFileSyscall(cint(http.fd), fd, addr off,
@@ -568,8 +568,22 @@ proc readHeader*(http: Http): bool {.flow.} =
   pool.slots[http.slot].len = currentLen    # header + any body bytes already read
   http.server.logFd(lvlTRACE, int(http.fd), "header complete, " & $currentLen & " bytes, headerEnd=" & $headerEnd)
   http.headerEnd = headerEnd
+  if hasHeaderField(pool, http.slot, headerEnd, "transfer-encoding"):
+    # Requests framed with Transfer-Encoding are not supported. Honoring a
+    # Content-Length from such a request — or treating the body bytes as the
+    # start of the next pipelined request — is a request-smuggling hazard
+    # behind proxies. Reply 501 + close.
+    http.server.logFailure(fkClientProtocol, int(http.fd),
+      "transfer-encoding on request — rejecting (501, close)")
+    replyRaw(http, 501, "transfer-encoding not supported\n")
+    raise newException(ClientProtocolError, "transfer-encoding on request")
   if hasRequestBody(pool.slots[http.slot].p, mStart, mLen):
-    http.contentlen = parseContentLength(pool, http.slot, headerEnd)
+    let cl = parseContentLengthStrict(pool, http.slot, headerEnd)
+    if cl < 0:
+      http.server.logFailure(fkClientProtocol, int(http.fd),
+        "conflicting or invalid content-length — rejecting (close)")
+      raise newException(ClientProtocolError, "conflicting or invalid content-length")
+    http.contentlen = cl
   else:
     http.contentlen = 0
   if http.contentlen == 0:
@@ -678,78 +692,6 @@ proc readBodySpan*(http: Http): Span {.flow.} =
       return Span(p: pool.slots[http.slot].p, len: r)
     elif r == 0:
       return Span(p: nil, len: 0)           # peer closed
-    else:
-      raiseIoResult(r)
-  stallMarkPassive(http.server, http)     # body complete
-  return Span(p: nil, len: 0)
-
-proc uploadFile*(http: Http, dir, name: string, maxSize = -1): int {.flow.} =
-  ## Store the request body as `dir/name`, streamed slot by slot (no whole-file
-  ## buffering). Returns the number of bytes stored. `name` is sanitized —
-  ## anything that could escape `dir` (empty, ".", "..", containing '/' or
-  ## "..") raises SocketError. maxSize >= 0: if the body exceeds it, a 413 with
-  ## Connection: close is sent (replyRaw — no slot needed, body not drained),
-  ## then SocketError is raised; sessionFlow's closeLinger does the safe close
-  ## (SHUT_WR, bounded drain, close) so the 413 is not RST-killed. Also raises
-  ## SocketError on a mid-body peer close (via foreachBodyPart). The caller
-  ## replies on success (e.g. "stored N bytes").
-  if name.len == 0 or name == "." or name == ".." or '/' in name or ".." in name:
-    raise newException(SocketError, "bad filename")
-  createDir(dir)
-  let fd = posix.open((dir / name).cstring, O_WRONLY or O_CREAT or O_TRUNC, 0o644)
-  if fd < 0: raise newException(SocketError, "cannot open file")
-  try:
-    foreachBodyPart(http, part):
-      if maxSize >= 0 and result + part.len > maxSize:
-        http.server.logFailure(fkResourceReject, int(http.fd),
-          "upload exceeds maxSize " & $maxSize & " -> 413 + close")
-        replyRaw(http, 413, "upload exceeds maxSize " & $maxSize & "\n")
-        raise newException(SocketError, "upload exceeds maxSize " & $maxSize)
-      var off = 0
-      while off < part.len:
-        let w = posix.pwrite(fd, addr part.p[off], part.len - off, Off(result))
-        if w <= 0: break
-        off += w
-      result += part.len
-  finally:
-    discard posix.close(fd)
-
-proc readBodyAppend*(http: Http): Span {.flow.} =
-  ## One-slot model: like readBodySpan, but body bytes are APPENDED
-  ## after the header in the same slot (recv into p[headerEnd + bodyReceived]),
-  ## so the parsed header and all request views stay valid for the whole request.
-  ## The declared Content-Length must fit in the slot behind the header — raises
-  ## SocketError on oversize (caller replies 413 and closes).
-  ## Returns len == 0 when the body is complete
-  ## (bodyReceived == contentlen) or the peer closed mid-body.
-  let pool = http.server.memorypool
-  if http.bodyReceived >= http.contentlen:
-    stallMarkPassive(http.server, http)  # body complete: request fully received
-    return Span(p: nil, len: 0)
-  let room = pool.slotcapacity - http.headerEnd   # slot space behind the header
-  if http.contentlen > room:
-    raise newException(ClientProtocolError, "content-length " & $http.contentlen &
-      " exceeds slot room behind header (" & $room & ") — too large for one slot")
-  let b = pool.slots[http.slot].p
-  if http.bodyReceived == 0:
-    let buffered = pool.slots[http.slot].len - http.headerEnd  # body bytes already in the slot
-    if buffered > 0:
-      let n = min(buffered, http.contentlen)
-      http.bodyReceived = n
-      return Span(p: cast[ptr UncheckedArray[char]](cast[uint](addr b[http.headerEnd])), len: n)
-  while http.bodyReceived < http.contentlen:
-    let dest = http.headerEnd + http.bodyReceived
-    let toRead = min(room - http.bodyReceived, http.contentlen - http.bodyReceived)
-    let r = ringRecv(int(http.fd), unsafeAddr b[dest], toRead)
-    http.server.logFd(lvlTRACE, int(http.fd), "body-append recv r=" & $r & " received=" &
-                      $(http.bodyReceived + max(r, 0)) & "/" & $http.contentlen)
-    if r > 0:
-      http.bodyReceived += r
-      pool.slots[http.slot].len = http.headerEnd + http.bodyReceived  # total bytes in slot
-      stallTouch(http.server, http)
-      return Span(p: cast[ptr UncheckedArray[char]](cast[uint](addr b[dest])), len: r)
-    elif r == 0:
-      return Span(p: nil, len: 0)           # peer closed mid-body
     else:
       raiseIoResult(r)
   stallMarkPassive(http.server, http)     # body complete

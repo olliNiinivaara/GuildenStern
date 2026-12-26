@@ -14,6 +14,11 @@ proc handleRequest(http: Http) {.flow.} = http.reply "hello world"
 startStreamServer(8080, handleRequest)
 waitForShutdown()
 ```
+## Release notes, 10.1.0 (2026-12-26)
+- Improved logging, error handing, and error codes
+- Custom work thread dispatcher instead of kernel-driven. Of little practical value, but makes Guildenstern competitive in wrk -style ("idle revving") benchmarks
+- Other minor improvements here and there
+
 ## Release notes, 10.0.0 (2026-12-20)
 - this is a major rewrite with streamserver and wsserver replacing and deprecating all previous servers
 - due to io_uring, only Linux is supported from now on

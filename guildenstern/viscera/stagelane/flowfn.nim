@@ -13,6 +13,7 @@
 ## let t = go f.call("me")
 ## let g = flowFn(greet, "bound")         # arguments can be bound: FlowFn[proc (): string]
 ## ```
+{.push hint[ConvFromXtoItselfNotNeeded]:off.}
 import std/macros
 import ./core, ./transform
 
@@ -32,7 +33,7 @@ proc runFrame*[R](c: Frame): R {.flowCtor: identCtor.} =
 
 proc isNil*[P](f: FlowFn[P]): bool = f.fn == nil
 
-proc procSig(f: NimNode): NimNode =
+proc procSig(f: NimNode): NimNode {.hint[ConvFromXtoItselfNotNeeded]:off.} =
   ## the formal parameters of the stub `f` as (ret, [name, type]...)
   var ty = f.getTypeInst
   if ty.kind == nnkBracketExpr and ty.len > 0 and ty[0].eqIdent("typeDesc"): ty = ty[1]
@@ -117,7 +118,9 @@ macro flowFn*(f: typed, bound: varargs[typed]): untyped =
       newTree(nnkCast, box, envP)))
   let ctorCall = newCall(w)
   for a in callArgs: ctorCall.add a
-  body.add newAssignment(ident"result", newCall(ident"Frame", ctorCall))
+  # the ctor already returns Frame: assigning it directly avoids a pointless
+  # Frame->Frame conversion (warns ConvFromXtoItselfNotNeeded)
+  body.add newAssignment(ident"result", ctorCall)
   let thunkDef = newTree(nnkProcDef, thunk, newEmptyNode(), newEmptyNode(), tparams,
     newTree(nnkPragma, ident"nimcall"), newEmptyNode(), body)
   var res = newStmtList()

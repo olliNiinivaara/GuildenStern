@@ -1,4 +1,5 @@
 ## stagelane/sync — channels, locks and friends, all built on `park`/`notify`.
+{.push hint[XDeclaredButNotUsed]:off.}  # vendored: generated flow-exit procs + a few unused decls are expected
 import std/[deques, macros, options]
 import ./core, ./sched
 export options

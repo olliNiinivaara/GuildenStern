@@ -1,4 +1,4 @@
-const GuildenSternVersion* = "10.0.0-alpha"
+const GuildenSternVersion* = "10.1.0"
 
 #  Guildenstern
 #
@@ -37,9 +37,9 @@ proc listenTcpSingle*(port: int, host = "0.0.0.0", backlog = 128): TcpListener =
   TcpListener(fd: fd)
 
 const
-  shutdownPollMs* = 20            ## waitForShutdown poll interval while reaping workers
-  StallFlagInUse* = 0x01'u8       ## slot belongs to a live connection
-  StallFlagKillPending* = 0x04'u8 ## reaper already shut this fd down; skip on rescan
+  shutdownPollMs = 20            ## waitForShutdown poll interval while reaping workers
+  StallFlagInUse = 0x01'u8       ## slot belongs to a live connection
+  StallFlagKillPending = 0x04'u8 ## reaper already shut this fd down; skip on rescan
 
 type
   HttpObj* {.inheritable.} = object
@@ -64,10 +64,6 @@ type
     worker*: Worker ## owning worker thread (nil only in test/constructed objects)
 
   Http* = ptr HttpObj
-
-  #RequestReaderCallback* = proc(http: Http): int {.nimcall.}
-  #RequestReceiver* = iterator(http: Http): Span
-  RequestReceiver* =  proc(http: Http) {.nimcall.}
 
   ## Diagnostic log sink; nil uses the default colored stdout sink.
   LogCallback* = proc(loglevel: Level, source: string, message: string) {.gcsafe, nimcall, raises: [].}
@@ -119,7 +115,7 @@ type
     loglevel* = lvlInfo         ## minimum level passed to the log callback
     maxSockets* = 10000         ## per-server stall registry capacity (fixed array)
     memoryWaitTimeoutMs* = 5000 ## max wait for a free memory slot before 429+close
-    max429PerHour* = 100        ## escalation: more 429 rejections per hour than this -> one lvlError per window
+    maxRejectPerHour* = 100     ## memoryWaitReplyCode rejections per rolling hour before one lvlError
     stallTimeoutMs* = 5000      ## active fd: max time without any byte before kill
     requestTimeoutSec* = 30     ## active fd: max total time for one request, in SECONDS (catches dribblers)
     idleTimeoutMin*: float = 60 ## passive fd: max idle before kill, in MINUTES (opportunistic, on ticks).
@@ -133,8 +129,7 @@ type
     sndBufKb* = -1              ## SO_SNDBUF cap in KiB; <0 = server default
                                 ## (streamserver 0/kernel default, wsserver 64),
                                 ## 0 = explicitly kernel default, >0 = cap
-    memoryWaitReplyCode* = 429  ## status sent when the memory-slot wait times out
-                                ## (streamserver: 429; wsserver overrides to 503)
+    memoryWaitReplyCode* = 503  ## status sent when the memory-slot wait times out (overload)
 
   BaseServerObj* {.inheritable.} = object
     name*: string
@@ -142,7 +137,7 @@ type
     config*: ServerConfig       ## the server's OWN COPY of the ServerConfig,
                                 ## made in initStreamServer; mutable per server
                                 ## from the owning thread
-    reject429count*: int        ## 429s in the current 1h window (runtime state, server thread only)
+    rejectCount*: int           ## memoryWaitReplyCode rejections in the current 1h window (server thread only)
     rejectWindowStart*: int64   ## ms timestamp of the current 1h window
     errBurstCount*: int          ## handler exceptions in the current 10 s burst window (heuristic, racy ok)
     errBurstWindowStart*: int64  ## ms timestamp of the current burst window
@@ -150,7 +145,6 @@ type
     thread*: Thread[Worker]   ## alias = workers[0].thread
     acceptorThread*: Thread[BaseServer]  ## single listener acceptor thread
     memorypool*: ptr MemoryPool
-    requestReceiver*: RequestReceiver
     slotSem*: Semaphore         ## shared gate for free memory slots (permits == free slots)
     shutdownCh*: SharedChan[int]  ## requestShutdown pushes one token per worker;
                                 ## watchers cancel their scope
@@ -241,7 +235,7 @@ proc applyServerConfig*(cfg: var ServerConfig, path: string) =
         of "loglevel": next.loglevel = parseLevel(value)
         of "maxsockets": next.maxSockets = parseInt(value)
         of "memorywaittimeoutms": next.memoryWaitTimeoutMs = parseInt(value)
-        of "max429perhour": next.max429PerHour = parseInt(value)
+        of "maxrejectperhour": next.maxRejectPerHour = parseInt(value)
         of "stalltimeoutms": next.stallTimeoutMs = parseInt(value)
         of "requesttimeoutsec": next.requestTimeoutSec = parseInt(value)
         of "idletimeoutmin": next.idleTimeoutMin = parseFloat(value)
@@ -319,7 +313,7 @@ proc saveServerConfig*(path: string, cfg: ServerConfig) =
     f.writeLine("loglevel = " & ($cfg.loglevel)[3 ..^ 1].toLowerAscii)
     f.writeLine("maxSockets = " & $cfg.maxSockets)
     f.writeLine("memoryWaitTimeoutMs = " & $cfg.memoryWaitTimeoutMs)
-    f.writeLine("max429PerHour = " & $cfg.max429PerHour)
+    f.writeLine("maxRejectPerHour = " & $cfg.maxRejectPerHour)
     f.writeLine("stallTimeoutMs = " & $cfg.stallTimeoutMs)
     f.writeLine("requestTimeoutSec = " & $cfg.requestTimeoutSec)
     f.writeLine("idleTimeoutMin = " & $cfg.idleTimeoutMin)
@@ -353,14 +347,9 @@ proc initConfig*(cfg: var ServerConfig) =
   if cfg.host.len == 0: cfg.host = "0.0.0.0"
   if cfg.memoryPoolSize <= 0: cfg.memoryPoolSize = 3200
   if cfg.memorySlotSizeKb <= 0: cfg.memorySlotSizeKb = 16
-  when defined(release):
-    # a request header must fit in one slot: 8 KB header + 8 KB extra = 16 KB
-    # minimum.
-    doAssert cfg.memorySlotSizeKb >= 16,
-      "memorySlotSizeKb must be >= 16, got " & $cfg.memorySlotSizeKb
   if cfg.maxSockets <= 0: cfg.maxSockets = 10000
   if cfg.memoryWaitTimeoutMs <= 0: cfg.memoryWaitTimeoutMs = 5000
-  if cfg.max429PerHour <= 0: cfg.max429PerHour = 100
+  if cfg.maxRejectPerHour <= 0: cfg.maxRejectPerHour = 100
   if cfg.stallTimeoutMs <= 0: cfg.stallTimeoutMs = 5000
   if cfg.requestTimeoutSec <= 0: cfg.requestTimeoutSec = 30
   if cfg.idleTimeoutMin <= 0: cfg.idleTimeoutMin = 60
@@ -398,7 +387,7 @@ proc spanSnippet*(p: ptr UncheckedArray[char], n: int, max = 48): string =
     let c = p[i]
     result.add if c in {' '..'~'}: c else: '.'
 
-var logSinkLock*: Lock ## makes default-sink lines atomic across server threads
+var logSinkLock: Lock ## makes default-sink lines atomic across server threads
 initLock(logSinkLock)
 
 proc defaultLogSink*(level: Level, source: string, message: string) {.gcsafe, nimcall.} =
@@ -447,14 +436,11 @@ template logFd*(server: BaseServer, level: Level, fd: int, message: string) =
     if not isNil(cb):
       cb(level, server.name & " fd=" & $fd, message)
 
-proc failureLevel*(kind: FailureKind): Level =
+proc failureLevel(kind: FailureKind): Level =
   case kind
   of fkPeerGone, fkClientProtocol, fkCancelled: lvlDebug
   of fkHandlerBug, fkErrorBurst, fkResourceReject: lvlWarn
   of fkHandlerError, fkServerIo: lvlError
-
-proc countsForHandlerBurst*(kind: FailureKind): bool =
-  kind == fkHandlerError
 
 template logFailure*(server: BaseServer, kind: FailureKind, fd: int, message: string) =
   ## One-place severity policy for classified failures.

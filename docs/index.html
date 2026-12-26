@@ -683,19 +683,22 @@ There is also a typed <code>FlowFn</code> overload for custom handler data:
 <li><strong>Host:</strong> <code>cfg.host</code> is the IPv4 bind address (default <code>"0.0.0.0"</code>, e.g.
   <code>"127.0.0.1"</code> for loopback-only).</li>
 <li><strong>Workers:</strong> <code>cfg.threadCount</code> sets the number of worker threads (0 = logical
-  cores / 2, minimum 1). Each worker gets its own io_uring loop and listener;
-  for more than one worker the listeners share the port with <code>SO_REUSEPORT</code>. Multiple different servers on the same
-  port are not supported — use distinct ports behind the reverse proxy.</li>
-<li><strong>Multiple servers:</strong> a process can run several servers on different ports
-  (even with different configs). Shutdown is process-wide: it stops all
-  servers.</li>
+  cores / 2, minimum 1).</li>
+<li><strong>Multiple servers:</strong> a process can run several servers on different ports. Multiple     different servers on the same port are not supported — use distinct ports behind the reverse proxy. Shutdown is process-wide: it stops all servers.</li>
 </ul>
-<h2>Connection and request lifecycle</h2>
+<h2>Connection lifecycle</h2>
+<ul>
+<li>each server owns one port, one blocking listening socket, and one dedicated acceptor thread that performs accept();</li>
+<li>accepted fds are handed round-robin to per-worker bounded dispatch queues; the dispatch queues are bounded by <code>maxSockets</code>
+if a worker's queue is full, the acceptor spills to another queue with room; if all queues are full, it holds the accepted fd, backs off briefly, and retries</li>
+<li>each worker owns its io_uring loop, scheduler scope, stall registry, and dispatch queue</li>
+</ul>
+<h2>Request lifecycle</h2>
 <p>A connection is assigned to one worker thread for its whole life and stays on that thread.</p>
 <ol>
 <li>The worker waits for a request header, using a slot from the shared memory
    pool. If no slot is free, it waits up to <code>memoryWaitTimeoutMs</code>; on timeout
-   it replies with <code>memoryWaitReplyCode</code> (default 429) and closes.</li>
+   it replies with <code>memoryWaitReplyCode</code> (default 503, Service Unavailable) and closes.</li>
 <li><code>readHeader</code> parses the request line and headers. A clean peer close before a
    complete header ends the connection; malformed/oversized headers raise and
    close.</li>
@@ -711,7 +714,7 @@ There is also a typed <code>FlowFn</code> overload for custom handler data:
 <li>A reply made before the request body was fully consumed is guarded: small unread bodies are drained automatically, large unread bodies with an error status (<code>&gt;= 400</code>) are skipped and the response carries, large unread bodies with a success status are treated as (your) bug: the server logs it and closes the connection.</li>
 <li>An exception escaping the handler is logged and closes that connection. Too
   many handler exceptions in a short window trigger the error-burst guard
-  (429 + close).</li>
+  (503 + close).</li>
 <li>Timeouts are enforced by the per-server reaper tick (<code>reaperTickMs</code>,
   compile-time default <code>tickintervalms = 4000</code> ms): <code>stallTimeoutMs</code> kills an
   active connection with no bytes, <code>requestTimeoutSec</code> caps total time for one
@@ -732,7 +735,7 @@ There is also a typed <code>FlowFn</code> overload for custom handler data:
   blocks until shutdown is requested, then joins the workers (bounded by the
   compile-time <code>shutdownwaittime</code>, default 3000 ms). It logs <code>goodbye</code> when all workers exited cleanly, or an
   error with the number of stuck threads on timeout.</li>
-<li><strong><code>isShuttingDown()</code></strong> lets long-running handler loops poll whether shutdown
+<li><strong><code>isShuttingDown()</code></strong> lets you poll whether shutdown
   has begun and stop early.</li>
 </ul>
 </section>
@@ -796,7 +799,7 @@ changes to the object after start do not affect a running server.</p>
 <tr>
 <td><code>memorySlotSizeKb</code></td>
 <td>16</td>
-<td><strong>Must be large enough for the biggest request header block you accept</strong> — <code>readHeader</code> rejects oversize headers. Release builds assert <code>memorySlotSizeKb &gt;= 16</code>. It also caps how much of a request body can sit in one slot — a larger body must be read with the streaming loop as described in <a href="#reading-the-body">Reading the body</a>.</td>
+<td><strong>Must be large enough for the biggest request header block you accept</strong> — <code>readHeader</code> rejects oversize headers. It also caps how much of a request body can sit in one slot — a larger body must be read with the streaming loop as described in <a href="#reading-the-body">Reading the body</a>.</td>
 </tr>
 <tr>
 <td><code>loglevel</code></td>
@@ -806,7 +809,7 @@ changes to the object after start do not affect a running server.</p>
 <tr>
 <td><code>maxSockets</code></td>
 <td>10000</td>
-<td>Capacity of each worker's stall registry (fixed array + free-list). Every tracked connection needs an entry; when full, new connections are refused and closed.</td>
+<td>Capacity of each worker. Every tracked connection needs an entry in a registry; when full, new connections are refused.</td>
 </tr>
 <tr>
 <td><code>memoryWaitTimeoutMs</code></td>
@@ -814,9 +817,9 @@ changes to the object after start do not affect a running server.</p>
 <td>Max time a request waits for a free memory slot before it is answered with <code>memoryWaitReplyCode</code> and closed. Must be <code>&lt;= stallTimeoutMs</code>.</td>
 </tr>
 <tr>
-<td><code>max429PerHour</code></td>
+<td><code>maxRejectPerHour</code></td>
 <td>100</td>
-<td>Escalation: more than this many memory-wait rejections within one hour produces one <code>lvlError</code> log per window (so a slot-exhaustion flood is visible but not spammy).</td>
+<td>Escalation: more than this many memory-wait rejections (503) within one hour produces one <code>lvlError</code> log per window (so a slot-exhaustion flood is visible but not spammy).</td>
 </tr>
 <tr>
 <td><code>stallTimeoutMs</code></td>
@@ -836,7 +839,7 @@ changes to the object after start do not affect a running server.</p>
 <tr>
 <td><code>threadCount</code></td>
 <td>0 = cores/2</td>
-<td>Number of worker threads (0 resets to <code>countProcessors() div 2</code>, min 1). Each worker owns an io_uring loop and listener</td>
+<td>Number of worker threads (0 resets to <code>countProcessors() div 2</code>, min 1).</td>
 </tr>
 <tr>
 <td><code>sndBufKb</code></td>
@@ -907,11 +910,18 @@ threadCount = 4
 
 <h2>Logging</h2>
 <p>Set <code>cfg.logCallback</code> before
-calling <code>startStreamServer</code>. Leaving it to nil dircts the log messages to stdout. Signature:</p>
+calling <code>startStreamServer</code>. Leaving it to nil directs the log messages to stdout. Signature:</p>
 <div class="codehilite"><pre><span></span><code><span class="n">proc</span><span class="p">(</span><span class="n">level</span><span class="p">:</span><span class="w"> </span><span class="n">Level</span><span class="p">,</span><span class="w"> </span><span class="n">source</span><span class="p">:</span><span class="w"> </span><span class="nb">string</span><span class="p">,</span><span class="w"> </span><span class="n">message</span><span class="p">:</span><span class="w"> </span><span class="nb">string</span><span class="p">)</span>
 <span class="w">  </span><span class="sx">{.gcsafe</span>,<span class="w"> </span><span class="sx">nimcall</span>,<span class="w"> </span><span class="sx">raises</span>:<span class="w"> </span><span class="sx">[].}</span>
 </code></pre></div>
 
+<p>Levels:
+- <code>lvlDebug</code>: peer disconnects/resets/broken pipe, client protocol errors,
+    shutdown cancellation, and wire-level response details
+- <code>lvlWarn</code>: handler API bugs, planned resource rejections
+    (e.g. 503 policy lines), and one error-burst transition line per
+    window
+- <code>lvlError</code>: application handler exceptions and non-peer server I/O errors</p>
 <h3>Example</h3>
 <div class="codehilite"><pre><span></span><code><span class="c"># nim c -r --mm:atomicArc -d:flowThreads example.nim</span>
 
@@ -1018,14 +1028,13 @@ and returns a <code>WsMessage</code> with:</p>
 <ul>
 <li><code>kind</code>: <code>wmText</code>, <code>wmBinary</code>, or <code>wmClose</code>;</li>
 <li><code>data</code>: the message payload as a plain string (safe to keep), or for
-  <code>wmClose</code> a reason string (e.g. close code, <code>"eof"</code>, <code>"closed"</code>).</li>
+  <code>wmClose</code> a reason string (e.g. errno details or close code).</li>
 </ul>
 <p>Fragmented frames are reassembled internally. <strong>An inbound message must fit
 in one memory slot</strong>, adjust in config. Ping frames are answered with
 Pong automatically; Pong frames are ignored. A protocol violation (bad frame,
 oversize message, bad UTF-8, etc.) closes the connection with close code
-1002/1007/1009 and returns a <code>wmClose</code> message.  <code>wsRecv</code> also returns <code>wmClose</code> on peer EOF, server
-shutdown, or after <code>wsClose(ws)</code>.</p>
+1002/1007/1009 and returns a <code>wmClose</code> message.  <code>wsRecv</code> also returns <code>wmClose</code> on peer EOF, server shutdown, or after <code>wsClose(ws)</code>.</p>
 <p>After the loop ends, the reason is available in <code>ws.closeCause</code> and
 <code>ws.closeDetail</code> — see <a href="#lifecycle">Lifecycle</a>.</p>
 <h2>Sending</h2>
@@ -1245,8 +1254,8 @@ available as <code>ws.closeCause</code> and <code>ws.closeDetail</code>:</p>
 </tr>
 <tr>
 <td><code>wcRefused</code></td>
-<td>refused before upgrade: pool/registry exhausted (503)</td>
-<td>notice</td>
+<td>refused before upgrade</td>
+<td>debug</td>
 </tr>
 <tr>
 <td><code>wcSlowClient</code></td>
@@ -1272,6 +1281,11 @@ available as <code>ws.closeCause</code> and <code>ws.closeDetail</code>:</p>
 <td><code>wcProtocolError</code></td>
 <td>close 1002/1007/1009 — protocol violation</td>
 <td>warn</td>
+</tr>
+<tr>
+<td><code>wcHandlerError</code></td>
+<td>internal error</td>
+<td><code>error</code></td>
 </tr>
 </tbody>
 </table>

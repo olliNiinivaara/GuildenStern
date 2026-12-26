@@ -6,15 +6,15 @@ import viscera/formdata ; export formdata
 import viscera/fileserve ; export fileserve
 export Span
 
-const shutdownChCap* = 64           ## tokens buffered per server shutdown channel
+const shutdownChCap = 64            ## tokens buffered per server shutdown channel
 
-const listenBacklog* = 4096        ## listen(2) backlog for worker sockets
-const rejectWindowMs* = 3_600_000  ## rolling 1 h window for the 429-escalation counter
-const errBurstWindowMs* = 10_000   ## 10 s window for the handler-error burst guard
-const errBurstMax* = 50            ## handler exceptions per window before 429+close
+const listenBacklog = 4096         ## listen(2) backlog for worker sockets
+const rejectWindowMs = 3_600_000   ## rolling 1 h window for the 429-escalation counter
+const errBurstWindowMs = 10_000    ## 10 s window for the handler-error burst guard
+const errBurstMax = 50             ## handler exceptions per window before 429+close
 
-const dispatchFullBackoffMs* = 1    ## pause when all worker dispatch queues are full or accept errors; lets workers drain without busy-spin
-const acceptErrorLogIntervalMs* = 1000  ## rate-limit accept-error logging to one line per second
+const dispatchFullBackoffMs = 1    ## pause when all worker dispatch queues are full or accept errors; lets workers drain without busy-spin
+const acceptErrorLogIntervalMs = 1000  ## rate-limit accept-error logging to one line per second
 
 proc drainUnread(s: TcpStream, maxDrain: int) =
   ## Bounded, non-parking drain of unread request bytes (error paths only) —
@@ -74,16 +74,19 @@ proc acquireSlotWait*(w: Worker, http: Http) {.flow.} =
       let code = srv.config.memoryWaitReplyCode
       srv.logFailure(fkResourceReject, int(http.fd), "memory wait timed out after " & $srv.config.memoryWaitTimeoutMs &
                 "ms — replying " & $code & " and closing")
-      socketer.replyRaw(http, code, "too many requests: out of memory slots\n")
-      # escalation: > max429perhour rejections within a rolling 1h window -> one lvlError
+      # the reaper frees held slots on the stallTimeoutMs deadline
+      socketer.replyRaw(http, code, "service unavailable: out of memory slots\n",
+                        retryAfter = max(1, srv.config.stallTimeoutMs div 1000))
+      # escalation: > maxRejectPerHour rejections in a rolling 1h window -> one lvlError
       let now = nowMs()
       if now - srv.rejectWindowStart >= rejectWindowMs:
         srv.rejectWindowStart = now
-        srv.reject429count = 0
-      inc srv.reject429count
-      if srv.reject429count == srv.config.max429PerHour + 1:
-        srv.log(lvlError, $code & " rate exceeded: " & $srv.reject429count & " memory rejections in the last hour (limit " &
-                $srv.config.max429PerHour & ") — server is over capacity")
+        srv.rejectCount = 0
+      inc srv.rejectCount
+      if srv.rejectCount == srv.config.maxRejectPerHour + 1:
+        srv.log(lvlError, $code & " rejection rate exceeded: " & $srv.rejectCount &
+                " rejections in the last hour (limit " & $srv.config.maxRejectPerHour &
+                ") — server is over capacity")
       return
     let epoch = epochOf(sem.q)
     if sem.permits > 0: continue
@@ -95,11 +98,11 @@ proc acquireSlotWait*(w: Worker, http: Http) {.flow.} =
       cancel(flag.timer)
     srv.logFd(lvlTRACE, int(http.fd), "woke from slotSem wait")
 
-proc tryReplyRaw(http: Http, code: int, body: string) {.flow.} =
+proc tryReplyRaw(http: Http, code: int, body: string, retryAfter = 0) {.flow.} =
   ## Best-effort error reply: a dead peer here must not count as a handler error
   ## or produce a second error log.
   try:
-    socketer.replyRaw(http, code, body)
+    socketer.replyRaw(http, code, body, retryAfter)
   except Exception as e:
     let kind = classifyFailure(e, fromHandler = false)
     http.server.logFailure(if kind == fkPeerGone: fkPeerGone else: fkServerIo,
@@ -115,9 +118,16 @@ proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
   http.fd = s.fd
   http.stallSlot = -1
   if not stallRegister(srv, addr http, int(s.fd)):
-    srv.logFd(lvlWarn, int(s.fd), "stall registry full — refusing connection")
-    s.close()   # registry full (maxsockets) — refuse the connection
+    # registry full: refuse with a status code (replyRaw needs no slot)
+    srv.logFailure(fkResourceReject, int(s.fd), "stall registry full — 503 + close")
+    replyRaw(addr http, srv.config.memoryWaitReplyCode,
+             "service unavailable: too many connections\n",
+             retryAfter = max(1, srv.config.stallTimeoutMs div 1000))
+    s.close()
     return
+  # request clock starts at accept, so header-less clients are reaped by
+  # requestTimeoutSec (not the 60-min idle sweep); readHeader keeps the state
+  stallMarkActive(srv, addr http)
   var inHandler = false
   try:
     while true:
@@ -195,8 +205,7 @@ proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
         of fkHandlerBug:
           break
         of fkHandlerError:
-          # burst guard: too many handler exceptions in a short window ->
-          # 429 + close, so a retry-looping client can't exhaust the server
+          # burst guard: handler crashes are a SERVER fault -> 503 + close
           let now = nowMs()
           if now - srv.errBurstWindowStart >= errBurstWindowMs:
             srv.errBurstWindowStart = now
@@ -204,10 +213,10 @@ proc sessionFlow*(w: Worker, s: TcpStream) {.flow.} =
           inc srv.errBurstCount
           if srv.errBurstCount > errBurstMax:
             if srv.errBurstCount == errBurstMax + 1:
-              srv.logFailure(fkErrorBurst, int(s.fd), "handler error burst — 429 + close: " & e.msg)
+              srv.logFailure(fkErrorBurst, int(s.fd), "handler error burst — 503 + close: " & e.msg)
             else:
               srv.logFd(lvlDebug, int(s.fd), "handler error burst continues: " & e.msg)
-            tryReplyRaw(addr http, 429, "too many errors\n")
+            tryReplyRaw(addr http, 503, "service unavailable: too many errors\n", retryAfter = 2)
             break
           srv.logFailure(fkHandlerError, int(s.fd), "handler error: " & e.msg)
           break
@@ -426,6 +435,7 @@ template startStreamServer*(port: int, requestHandler: untyped,
 {.pop.}
 
 when isMainModule:
+  import std/strutils
   import viscera/folderserver
   let port = if paramCount() >= 1: strutils.parseInt(paramStr(1)) else: 8080
   var cfg = ServerConfig()

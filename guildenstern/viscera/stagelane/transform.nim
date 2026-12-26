@@ -12,6 +12,7 @@
 ##
 ## Anything that does not contain a suspension point is copied through
 ## verbatim, so ordinary Nim code costs nothing.
+{.push hint[XDeclaredButNotUsed]:off.}  # vendored: generated flow-exit procs are expectedly unreferenced
 import std/[macros, strutils, sequtils, tables]
 import ./core
 
@@ -1110,7 +1111,9 @@ proc lowerTry(st: St, n: NimNode, dest: NimNode) =
         else:
           tys.add rbType(st, t)
       var cond: NimNode = nil
-      if tys.len == 0: cond = ident"true"
+      if tys.len == 0 or tys.anyIt(it.kind == nnkSym and it.strVal == "Exception"):
+        # the propagated exception is always `ref Exception`
+        cond = ident"true"
       else:
         for t in tys:
           let c1 = newTree(nnkInfix, ident"of", copyNimTree(exv), (if t.kind == nnkSym: ident(t.strVal) else: t))
@@ -1119,8 +1122,12 @@ proc lowerTry(st: St, n: NimNode, dest: NimNode) =
         let hl = st.newStage(inFin, "handler")
         let act = newStmtList()
         if asVar != nil:
-          act.add newAssignment(st.access(st.declare(asVar)),
-            newCall(rbType(st, asVar.getTypeInst), copyNimTree(exv)))
+          let asT = rbType(st, asVar.getTypeInst)
+          let asTName = if asT.kind == nnkSym: asT.strVal else: asT.repr
+          if asTName == "ref Exception":   # no self-conversion
+            act.add newAssignment(st.access(st.declare(asVar)), copyNimTree(exv))
+          else:
+            act.add newAssignment(st.access(st.declare(asVar)), newCall(asT, copyNimTree(exv)))
         act.add plainJump(st, hl)
         chain.add newTree(nnkElifBranch, cond, act)
         pending.add (hl, hbody)
@@ -1318,7 +1325,7 @@ proc stageProc(st: St, l: Stage, envT: NimNode, forwardOnly: bool): NimNode =
     # borrow the environment: no refcount traffic
     body = newStmtList(
       newTree(nnkLetSection, newIdentDefs(
-        newTree(nnkPragmaExpr, st.cId, newTree(nnkPragma, ident"cursor")),
+        newTree(nnkPragmaExpr, st.cId, newTree(nnkPragma, ident"cursor", ident"used")),
         newEmptyNode(), newTree(nnkCast, envT, st.pId))),
       body)
   result = newTree(nnkProcDef, l.name, newEmptyNode(), newEmptyNode(),
@@ -1400,6 +1407,24 @@ proc demoteFields(st: St) =
   when defined(flowStats):
     echo st.procName, ": env fields ", st.fields.len, " -> ", keep.len
   st.fields = keep
+
+proc markGeneratedUsed(n: NimNode) =
+  ## `{.used.}` on generated routines: stage/exit procs are only reached via
+  ## runtime Stage tables, so the compiler cannot see them as used.
+  const RoutineKinds = {nnkProcDef, nnkFuncDef, nnkMethodDef, nnkIteratorDef,
+                        nnkConverterDef, nnkTemplateDef}
+  proc walk(n: NimNode) =
+    if n.kind in RoutineKinds:
+      case n[4].kind
+      of nnkEmpty: n[4] = newTree(nnkPragma, ident"used")
+      of nnkPragma:
+        var has = false
+        for p in n[4]:
+          if p.eqIdent("used"): has = true
+        if not has: n[4].add ident"used"
+      else: discard
+    for ch in n: walk(ch)
+  walk(n)
 
 proc transformImpl(tType, ctorName, ctorParams, directName, directParams,
                    directPragmaList: NimNode, heap: bool, procDef: NimNode,
@@ -1655,6 +1680,8 @@ proc transformImpl(tType, ctorName, ctorParams, directName, directParams,
     wbody.add newAssignment(ident"result", ctor)
   result.add newTree(nnkProcDef, ctorName, newEmptyNode(), newEmptyNode(),
     ctorParams, newEmptyNode(), newEmptyNode(), wbody)
+
+  markGeneratedUsed(result)
   result = copyNimTree(result)   # break node sharing (sem mutates nodes in place)
   when defined(flowDebug):
     echo result.repr
